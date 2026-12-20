@@ -923,7 +923,8 @@
       DELETED_WORD_IDS: 'lte_deleted_word_ids_v1',
       ACCOUNT_OWNER_UID: 'lte_account_owner_uid_v1',
       GEMINI_MODELS_CACHE: 'lte_gemini_models_cache_v1',
-      HW_HISTORY: 'lte_hw_history_v1'
+      HW_HISTORY: 'lte_hw_history_v1',
+      HW_HISTORY_UPDATED_AT: 'lte_hw_history_updated_at_v1'
     };
 
     const BUILTIN_LEXICON = {
@@ -1174,6 +1175,7 @@ Wir wünschen Ihnen viel Freude beim Lesen und viel Erfolg beim Deutschlernen!`
       _revision: 0,
       activeTab: 'reader',
       hwHistory: [],
+      hwHistoryUpdatedAt: 0,
       hwPromptImages: [],
       hwAnswerImages: [],
       lastHwResult: null,
@@ -1285,6 +1287,7 @@ Wir wünschen Ihnen viel Freude beim Lesen und viel Erfolg beim Deutschlernen!`
       state.currentAnalysis = null;
       state.flashcards = [];
       state.hwHistory = [];
+      state.hwHistoryUpdatedAt = 0;
       state.hwPromptImages = [];
       state.hwAnswerImages = [];
       state.lastHwResult = null;
@@ -1338,6 +1341,10 @@ Wir wünschen Ihnen viel Freude beim Lesen und viel Erfolg beim Deutschlernen!`
         state.deletedWordIds = readStoredJson(KEYS.DELETED_WORD_IDS, scopeUid, isPlainObject) || {};
         const hwHist = readStoredJson(KEYS.HW_HISTORY, scopeUid, Array.isArray);
         state.hwHistory = hwHist ? hwHist.slice(0, LIMITS.MAX_HW_HISTORY) : [];
+        state.hwHistoryUpdatedAt = Number(readScoped(KEYS.HW_HISTORY_UPDATED_AT, scopeUid) || '0') || 0;
+        if (!state.hwHistoryUpdatedAt && state.hwHistory.length) {
+          state.hwHistoryUpdatedAt = Math.max(0, ...state.hwHistory.map(h => Number(h?.createdAt) || 0));
+        }
       } catch (e) {
         console.warn('State load fallback:', e);
       }
@@ -1353,7 +1360,8 @@ Wir wünschen Ihnen viel Freude beim Lesen und viel Erfolg beim Deutschlernen!`
         writeScoped(KEYS.ACTIVE_TEXT, state.activeTextId),
         writeScoped(KEYS.ACTIVE_TEXT_UPDATED_AT, String(state.activeTextUpdatedAt || 0)),
         writeScoped(KEYS.GEMINI_KEY, state.geminiKey),
-        writeScoped(KEYS.HW_HISTORY, JSON.stringify((state.hwHistory || []).slice(0, LIMITS.MAX_HW_HISTORY)))
+        writeScoped(KEYS.HW_HISTORY, JSON.stringify((state.hwHistory || []).slice(0, LIMITS.MAX_HW_HISTORY))),
+        writeScoped(KEYS.HW_HISTORY_UPDATED_AT, String(state.hwHistoryUpdatedAt || 0))
       ].every(Boolean);
       writeScoped(KEYS.AI_CACHE, JSON.stringify(state.aiCache));
       if (typeof scheduleCloudSync === 'function') {
@@ -1389,14 +1397,27 @@ Wir wünschen Ihnen viel Freude beim Lesen und viel Erfolg beim Deutschlernen!`
     }
 
     function clearPrivateViews() {
+      try { activeFetchController?.abort(); } catch (_) {}
+      try { activeHomeworkController?.abort(); } catch (_) {}
+      if (typeof homeworkWordCache !== 'undefined') homeworkWordCache.clear();
       closePopover();
       closeNewTextModal();
       closeFlashcardsModal();
       closeApiModal();
-      ['geminiApiKeyInput', 'modalTextTitle', 'modalTextContent', 'drawerSearchInput'].forEach(id => {
+      ['geminiApiKeyInput', 'modalTextTitle', 'modalTextContent', 'drawerSearchInput',
+        'hwPromptText', 'hwAnswerText', 'hwConfirmPrompt', 'hwConfirmAnswer'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.value = '';
       });
+      // Clear the previous account's homework content from the visible DOM as well as state.
+      state.hwPromptImages = [];
+      state.hwAnswerImages = [];
+      state.lastHwResult = null;
+      if (typeof renderHwImageThumbs === 'function') renderHwImageThumbs();
+      ['hwLoadingCard', 'hwConfirmCard', 'hwResultCard'].forEach(id => {
+        document.getElementById(id)?.classList.add('hidden');
+      });
+      document.getElementById('hwWordInfoPopover')?.remove();
       ['fcFrontGeorgian', 'fcFrontSentenceKa', 'fcBackGermanBase', 'fcBackSentenceDe', 'fcBackSynonyms', 'aiTestResultBox'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.textContent = '';
@@ -1723,6 +1744,7 @@ Wir wünschen Ihnen viel Freude beim Lesen und viel Erfolg beim Deutschlernen!`
     }
 
     let activeFetchController = null;
+    let activeHomeworkController = null;
     let activeKeyRoundRobin = 0;
 
     function getConfiguredGeminiKeys() {
@@ -1995,12 +2017,17 @@ Wir wünschen Ihnen viel Freude beim Lesen und viel Erfolg beim Deutschlernen!`
 
       let lastError = null;
       const models = [
-        'gemini-3.5-flash-lite',
-        'gemini-3.1-flash-lite',
+        'gemini-helium',
+        'gemini-4-hydrogen',
         'gemini-3.8-flash',
-        'gemini-3.6-flash',
-        'gemini-2.5-flash-lite'
+        'gemini-3.5-flash-lite',
+        'gemini-3.1-flash-lite'
       ];
+      const preferredModelOrder = models.map(name => name.toLowerCase());
+      const modelRank = name => {
+        const index = preferredModelOrder.indexOf(String(name || '').toLowerCase());
+        return index === -1 ? 0 : preferredModelOrder.length - index;
+      };
 
       for (let kOffset = 0; kOffset < geminiKeys.length; kOffset++) {
         const apiKey = geminiKeys[(activeKeyRoundRobin + kOffset) % geminiKeys.length];
@@ -2017,9 +2044,10 @@ Wir wünschen Ihnen viel Freude beim Lesen und viel Erfolg beim Deutschlernen!`
         } catch (_) {}
 
         if (Array.isArray(cachedModels) && cachedModels.length > 0) {
-          cachedModels.forEach(n => {
-            if (!candidateModels.includes(n)) candidateModels.unshift(n);
-          });
+          cachedModels
+            .filter(n => typeof n === 'string' && modelRank(n) > 0)
+            .sort((a, b) => modelRank(b) - modelRank(a))
+            .forEach(n => { if (!candidateModels.includes(n)) candidateModels.push(n); });
         } else {
           try {
             const listRes = await fetch('https://generativelanguage.googleapis.com/v1beta/models', {
@@ -2031,15 +2059,11 @@ Wir wünschen Ihnen viel Freude beim Lesen und viel Erfolg beim Deutschlernen!`
               const supported = (listJson?.models || [])
                 .filter(m => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
                 .map(m => String(m.name || '').replace(/^models\//, ''))
-                .filter(name => /flash/i.test(name));
+                .filter(name => modelRank(name) > 0);
               if (supported.length > 0) {
-                supported.sort((a, b) => {
-                  const score = n => (/3\.5.*flash/i.test(n) ? 4 : /3.*flash/i.test(n) ? 3 : /2\.5.*flash/i.test(n) ? 2 : 1);
-                  return score(b) - score(a);
-                });
-                supported.forEach(n => {
-                  if (!candidateModels.includes(n)) candidateModels.unshift(n);
-                });
+                supported.sort((a, b) => modelRank(b) - modelRank(a));
+                const orderedCandidates = [...supported, ...candidateModels];
+                candidateModels.splice(0, candidateModels.length, ...new Set(orderedCandidates));
                 try {
                   const rawM = localStorage.getItem(KEYS.GEMINI_MODELS_CACHE);
                   const parsedM = rawM ? JSON.parse(rawM) : {};
@@ -2056,12 +2080,15 @@ Wir wünschen Ihnen viel Freude beim Lesen und viel Erfolg beim Deutschlernen!`
           const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
 
           try {
-            const genConfig = {
-              temperature: 0.2,
-              responseMimeType: 'application/json'
-            };
-            if (model.includes('gemini-3') || model.includes('2.5')) {
-              genConfig.thinkingConfig = { thinkingBudget: 0 };
+            const genConfig = { responseMimeType: 'application/json' };
+            if (/^(gemini-helium|gemini-4-hydrogen)$/i.test(model)) {
+              // Helium and Hydrogen use thinkingLevel; neither should receive thinkingBudget.
+              genConfig.thinkingConfig = { thinkingLevel: 'MEDIUM' };
+            } else {
+              genConfig.temperature = 0.2;
+              if (model.includes('gemini-3') || model.includes('2.5')) {
+                genConfig.thinkingConfig = { thinkingBudget: 0 };
+              }
             }
 
             const res = await fetch(url, {
@@ -2159,6 +2186,7 @@ Wir wünschen Ihnen viel Freude beim Lesen und viel Erfolg beim Deutschlernen!`
     }
 
     async function fetchFreeFallbackTranslation(word, cleanSent, isPhrase = false, reasonNote = '') {
+      const scopeAtStart = localScope;
       try {
         const knownSentKa = getBestSavedSentenceTranslation(cleanSent);
         const [wordRes, sentKa, syns, wikiData] = await Promise.all([
@@ -2188,6 +2216,7 @@ Wir wünschen Ihnen viel Freude beim Lesen und viel Erfolg beim Deutschlernen!`
           localBase.grammarNote || ''
         ].filter(Boolean).join(' ');
 
+        if (localScope !== scopeAtStart) return null;
         return {
           word,
           baseForm: resolvedBase,
@@ -2288,7 +2317,9 @@ Wir wünschen Ihnen viel Freude beim Lesen und viel Erfolg beim Deutschlernen!`
       const signal = activeFetchController.signal;
 
       if (geminiKeys.length === 0) {
-        return await fetchFreeFallbackTranslation(word, cleanSent, isPhrase, 'Gemini გასაღები არ წერია');
+        const freeHit = await fetchFreeFallbackTranslation(word, cleanSent, isPhrase, 'Gemini გასაღები არ წერია');
+        if (localScope !== scopeAtStart) return null;
+        return freeHit;
       }
 
       const trimmedParagraph = cleanSentenceKey(paragraphText || cleanSent).slice(0, 1200);
@@ -2333,7 +2364,9 @@ Return ONLY valid JSON (all explanations in natural Georgian):
 
       let parsed;
       try {
-        parsed = validateGeminiResponse(await callGeminiWithFallbackModels(prompt, signal));
+        const rawParsed = await callGeminiWithFallbackModels(prompt, signal);
+        if (localScope !== scopeAtStart) return null;
+        parsed = validateGeminiResponse(rawParsed);
       } catch (err) {
         if (err.name === 'AbortError') throw err;
         const rawMsg = err?.message || 'შეცდომა';
@@ -2341,6 +2374,7 @@ Return ONLY valid JSON (all explanations in natural Georgian):
           ? 'Gemini ლიმიტი ამოიწურა (429)'
           : rawMsg.slice(0, 65);
         const freeHit = await fetchFreeFallbackTranslation(word, cleanSent, isPhrase, shortReason);
+        if (localScope !== scopeAtStart) return null;
         if (freeHit) {
           return freeHit;
         }
@@ -2999,6 +3033,7 @@ Return ONLY valid JSON (all explanations in natural Georgian):
     }
 
     async function retranslateCurrentSentence() {
+      const scopeAtStart = localScope;
       if (!state.activeSelection || !state.activeSelection.sentence) return;
       const cleanSent = cleanSentenceKey(state.activeSelection.sentence);
       if (!cleanSent) return;
@@ -3032,7 +3067,7 @@ TARGET sentence to translate: "${cleanSent}"
 
 Return ONLY valid JSON: {"georgianTranslation": "..."}`;
 
-          const strongModels = ['gemini-2.5-flash', 'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
+          const strongModels = ['gemini-helium', 'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
           for (let kOffset = 0; kOffset < geminiKeys.length && !newKa; kOffset++) {
             const apiKey = geminiKeys[(activeKeyRoundRobin + kOffset) % geminiKeys.length];
             for (const model of strongModels) {
@@ -3042,15 +3077,16 @@ Return ONLY valid JSON: {"georgianTranslation": "..."}`;
                   headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
                   body: JSON.stringify({
                     contents: [{ parts: [{ text: prompt }] }],
-                    generationConfig: {
-                      temperature: 0.1,
-                      responseMimeType: 'application/json'
-                    }
+                    generationConfig: /^(gemini-helium|gemini-4-hydrogen)$/i.test(model)
+                      ? { responseMimeType: 'application/json', thinkingConfig: { thinkingLevel: 'MEDIUM' } }
+                      : { temperature: 0.1, responseMimeType: 'application/json' }
                   })
                 });
+                if (localScope !== scopeAtStart) return;
                 if (res.ok) {
                   activeKeyRoundRobin = (activeKeyRoundRobin + kOffset + 1) % Math.max(1, geminiKeys.length);
                   const data = await res.json();
+                  if (localScope !== scopeAtStart) return;
                   const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
                   const parsed = JSON.parse(rawText);
                   recordAiUsage('gemini', false);
@@ -3065,11 +3101,14 @@ Return ONLY valid JSON: {"georgianTranslation": "..."}`;
             }
           }
         }
+        if (localScope !== scopeAtStart) return;
         if (!newKa) {
           const u = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=de&tl=ka&dt=t&q=${encodeURIComponent(cleanSent)}`;
           const r = await fetch(u);
+          if (localScope !== scopeAtStart) return;
           if (r.ok) {
             const d = await r.json();
+            if (localScope !== scopeAtStart) return;
             if (Array.isArray(d?.[0])) {
               newKa = d[0].map(part => part?.[0] || '').join('').trim();
             }
@@ -3108,10 +3147,12 @@ Return ONLY valid JSON: {"georgianTranslation": "..."}`;
         if (updatedSaved) renderDrawerWordList();
         showToast('წინადადების თარგმანი განახლდა');
       } catch (err) {
-        if (sentEl) sentEl.textContent = prevText;
-        showToast('წინადადების თარგმნის შეცდომა — სცადეთ ხელახლა');
+        if (localScope === scopeAtStart) {
+          if (sentEl) sentEl.textContent = prevText;
+          showToast('წინადადების თარგმნის შეცდომა — სცადეთ ხელახლა');
+        }
       } finally {
-        if (btn) btn.disabled = false;
+        if (localScope === scopeAtStart && btn) btn.disabled = false;
       }
     }
 
@@ -3740,6 +3781,7 @@ Return ONLY valid JSON: {"georgianTranslation": "..."}`;
     }
 
     async function testConfiguredAiKeys() {
+      const scopeAtStart = localScope;
       const rawVal = (document.getElementById('geminiApiKeyInput')?.value || '').trim();
       state.geminiKey = rawVal;
       saveState();
@@ -3762,23 +3804,23 @@ Return ONLY valid JSON: {"georgianTranslation": "..."}`;
 
       const results = [];
       for (let i = 0; i < keys.length; i++) {
+        if (localScope !== scopeAtStart) return;
         const k = keys[i];
         try {
-          let testModel = 'gemini-3.5-flash-lite';
+          let testModel = 'gemini-helium';
+          const testModelOrder = ['gemini-helium', 'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
           try {
             const mRes = await fetch('https://generativelanguage.googleapis.com/v1beta/models', {
               headers: { 'x-goog-api-key': k }
             });
+            if (localScope !== scopeAtStart) return;
             if (mRes.ok) {
               const mJson = await mRes.json();
-              const found = (mJson?.models || [])
+              if (localScope !== scopeAtStart) return;
+              const found = new Set((mJson?.models || [])
                 .filter(m => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
-                .map(m => String(m.name || '').replace(/^models\//, ''))
-                .filter(n => /flash/i.test(n));
-              if (found.length > 0) {
-                found.sort((a, b) => (/3\.5/i.test(b) ? 1 : 0) - (/3\.5/i.test(a) ? 1 : 0));
-                testModel = found[0];
-              }
+                .map(m => String(m.name || '').replace(/^models\//, '').toLowerCase()));
+              testModel = testModelOrder.find(name => found.has(name)) || testModel;
             }
           } catch (_) {}
 
@@ -3788,8 +3830,14 @@ Return ONLY valid JSON: {"georgianTranslation": "..."}`;
               'Content-Type': 'application/json',
               'x-goog-api-key': k
             },
-            body: JSON.stringify({ contents: [{ parts: [{ text: 'OK' }] }] })
+            body: JSON.stringify({
+              contents: [{ parts: [{ text: 'OK' }] }],
+              generationConfig: /^(gemini-helium|gemini-4-hydrogen)$/i.test(testModel)
+                ? { thinkingConfig: { thinkingLevel: 'MEDIUM' } }
+                : {}
+            })
           });
+          if (localScope !== scopeAtStart) return;
           if (r.ok) {
             results.push(`✅ Gemini გასაღები #${i + 1} (${testModel}) მუშაობს იდეალურად!`);
           } else {
@@ -3801,6 +3849,7 @@ Return ONLY valid JSON: {"georgianTranslation": "..."}`;
         }
       }
 
+      if (localScope !== scopeAtStart) return;
       renderAiQuotaDashboard();
       const allOk = results.every(x => x.startsWith('✅'));
       box.className = allOk
@@ -3878,7 +3927,9 @@ Return ONLY valid JSON: {"georgianTranslation": "..."}`;
         texts: state.texts,
         activeTextId: state.activeTextId,
         savedWords: state.savedWords,
-        aiCache: state.aiCache
+        aiCache: state.aiCache,
+        hwHistory: (state.hwHistory || []).slice(0, LIMITS.MAX_HW_HISTORY),
+        hwHistoryUpdatedAt: state.hwHistoryUpdatedAt || 0
       };
       const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8' });
       const url = URL.createObjectURL(blob);
@@ -3978,6 +4029,30 @@ Return ONLY valid JSON: {"georgianTranslation": "..."}`;
             state.savedWords = mergedWords;
           }
 
+          if (Array.isArray(data.hwHistory)) {
+            const importedHistory = data.hwHistory
+              .filter(h => h && typeof h === 'object' && !Array.isArray(h)
+                && typeof h.id === 'string' && h.id.length > 0 && h.id.length <= 100
+                && Number.isFinite(Number(h.createdAt)) && h.result && typeof h.result === 'object' && !Array.isArray(h.result))
+              .map(h => ({
+                id: h.id,
+                createdAt: Number(h.createdAt),
+                level: typeof h.level === 'string' ? h.level.slice(0, 12) : 'B1',
+                includeScore: Boolean(h.includeScore),
+                promptText: typeof h.promptText === 'string' ? h.promptText.slice(0, LIMITS.MAX_CHARS_PER_TEXT) : '',
+                answerText: typeof h.answerText === 'string' ? h.answerText.slice(0, LIMITS.MAX_CHARS_PER_TEXT) : '',
+                result: h.result
+              }));
+            if (importedHistory.length) {
+              const byId = new Map((state.hwHistory || []).map(h => [h.id, h]));
+              importedHistory.forEach(h => byId.set(h.id, h));
+              state.hwHistory = Array.from(byId.values())
+                .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+                .slice(0, LIMITS.MAX_HW_HISTORY);
+              markHomeworkHistoryChanged();
+            }
+          }
+
           if (data.aiCache && typeof data.aiCache === 'object' && !Array.isArray(data.aiCache)) {
             const entries = Object.entries(data.aiCache).slice(0, 1600);
             for (const [k, v] of entries) {
@@ -4009,6 +4084,7 @@ Return ONLY valid JSON: {"georgianTranslation": "..."}`;
           saveState();
           renderReader();
           renderDrawerWordList();
+          renderHwHistoryList();
           showToast(skippedTexts
             ? `ასლი აღდგა, მაგრამ ლიმიტის გამო ${skippedTexts} ტექსტი ვერ დაემატა`
             : 'სარეზერვო ასლი წარმატებით აღდგა');
@@ -4208,7 +4284,7 @@ Return ONLY valid JSON: {"georgianTranslation": "..."}`;
     // =========================================================================
     // CLOUD SYNC v2
     // =========================================================================
-    const CLOUD_SCHEMA_VERSION = 2;
+    const CLOUD_SCHEMA_VERSION = 3;
     const CLOUD_BATCH_SIZE = 400;
     const CLOUD_PULL_OVERLAP_MS = 2 * 60 * 1000;
     const CLOUD_TOMBSTONE_MAX_AGE_MS = 60 * 24 * 60 * 60 * 1000;
@@ -4234,14 +4310,24 @@ Return ONLY valid JSON: {"georgianTranslation": "..."}`;
         writeScoped(KEYS.DELETED_TEXT_IDS, JSON.stringify(state.deletedTextIds || {}));
         writeScoped(KEYS.DELETED_WORD_IDS, JSON.stringify(state.deletedWordIds || {}));
         writeScoped(KEYS.HW_HISTORY, JSON.stringify((state.hwHistory || []).slice(0, LIMITS.MAX_HW_HISTORY)));
+        writeScoped(KEYS.HW_HISTORY_UPDATED_AT, String(state.hwHistoryUpdatedAt || 0));
       } catch (_) {}
     }
 
     function resetLocalUserData() {
       resetWorkingState();
+      state.hwHistoryUpdatedAt = Date.now();
       persistLocalState();
       renderReader();
       renderDrawerWordList();
+    }
+
+    // Retained for compatibility with the previous version's legacy cleanup helper.
+    function clearLegacyUnscopedKeys() {
+      [KEYS.TEXTS, KEYS.ACTIVE_TEXT, KEYS.SAVED_WORDS, KEYS.AI_CACHE, KEYS.GEMINI_KEY,
+        KEYS.ACTIVE_TEXT_UPDATED_AT, KEYS.DELETED_TEXT_IDS, KEYS.DELETED_WORD_IDS].forEach(k => {
+        try { localStorage.removeItem(k); } catch (_) {}
+      });
     }
 
     function cloudStr(v, max) { return String(v == null ? '' : v).slice(0, max); }
@@ -4381,14 +4467,33 @@ Return ONLY valid JSON: {"georgianTranslation": "..."}`;
         changed = true;
       }
       if (data && Array.isArray(data.hwHistory)) {
-        const byId = new Map((state.hwHistory || []).map(h => [h.id, h]));
-        data.hwHistory.forEach(h => {
-          if (h && h.id && !byId.has(h.id)) byId.set(h.id, h);
-        });
-        state.hwHistory = Array.from(byId.values())
-          .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
-          .slice(0, LIMITS.MAX_HW_HISTORY);
-        changed = true;
+        const remoteHistoryUpdatedAt = Number(data.hwHistoryUpdatedAt) || 0;
+        if (remoteHistoryUpdatedAt > 0) {
+          // A timestamped snapshot is authoritative, so deletions propagate too.
+          if (remoteHistoryUpdatedAt > (state.hwHistoryUpdatedAt || 0)) {
+            state.hwHistory = data.hwHistory
+              .filter(h => h && typeof h.id === 'string')
+              .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+              .slice(0, LIMITS.MAX_HW_HISTORY);
+            state.hwHistoryUpdatedAt = remoteHistoryUpdatedAt;
+            changed = true;
+          }
+        } else {
+          // Backward-compatible merge for metadata written before schema v3.
+          const byId = new Map((state.hwHistory || []).map(h => [h.id, h]));
+          data.hwHistory.forEach(h => {
+            if (h && h.id && !byId.has(h.id)) byId.set(h.id, h);
+          });
+          const merged = Array.from(byId.values())
+            .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+            .slice(0, LIMITS.MAX_HW_HISTORY);
+          if (merged.length !== (state.hwHistory || []).length) changed = true;
+          state.hwHistory = merged;
+          state.hwHistoryUpdatedAt = Math.max(
+            state.hwHistoryUpdatedAt || 0,
+            ...data.hwHistory.map(h => Number(h?.createdAt) || 0)
+          );
+        }
       }
       return changed;
     }
@@ -4460,8 +4565,9 @@ Return ONLY valid JSON: {"georgianTranslation": "..."}`;
       }
       if (!cloud.user || cloud.user.uid !== uid) return 0;
 
-      const metaDirty = migrate || (state.activeTextUpdatedAt || 0) > since
-        || (state.hwHistory || []).some(h => (h?.createdAt || 0) > since);
+      const metaDirty = migrate
+        || (state.activeTextUpdatedAt || 0) > since
+        || (state.hwHistoryUpdatedAt || 0) > since;
       if (metaDirty) {
         const meta = {
           email: userAtStart.email || '',
@@ -4469,6 +4575,7 @@ Return ONLY valid JSON: {"georgianTranslation": "..."}`;
           activeTextId: state.activeTextId,
           activeTextUpdatedAt: state.activeTextUpdatedAt || 0,
           hwHistory: (state.hwHistory || []).slice(0, LIMITS.MAX_HW_HISTORY),
+          hwHistoryUpdatedAt: state.hwHistoryUpdatedAt || 0,
           schemaVersion: CLOUD_SCHEMA_VERSION,
           updatedAt: startedAt
         };
@@ -4495,26 +4602,32 @@ Return ONLY valid JSON: {"georgianTranslation": "..."}`;
         const { doc, getDoc } = cloud.fs;
         let migrate = false;
         let metaData = null;
+        const firstHydration = !cloud.initialHydrated;
+        const shouldPull = firstHydration || Boolean(opts.pull);
 
-        if (!cloud.initialHydrated) {
+        if (shouldPull) {
           const snap = await getDoc(doc(cloud.db, 'users', uid));
           if (!cloud.user || cloud.user.uid !== uid) return;
           metaData = snap.exists() ? snap.data() : null;
-          migrate = !metaData || (metaData.schemaVersion || 0) < CLOUD_SCHEMA_VERSION;
-          if (metaData && migrate) {
-            mergeCloudUserData(metaData);
-            persistLocalState();
-            renderReader();
-            renderDrawerWordList();
+
+          if (firstHydration) {
+            migrate = !metaData || (metaData.schemaVersion || 0) < CLOUD_SCHEMA_VERSION;
+            if (metaData && migrate) {
+              mergeCloudUserData(metaData);
+              persistLocalState();
+              renderReader();
+              renderDrawerWordList();
+            }
           }
         }
 
-        if (!cloud.initialHydrated || opts.pull) {
+        if (shouldPull) {
           await pullFromCloud(uid);
           if (!cloud.user || cloud.user.uid !== uid) return;
-          if (metaData && !migrate && mergeCloudMeta(metaData)) {
+          if (metaData && mergeCloudMeta(metaData)) {
             persistLocalState();
             renderReader();
+            renderHwHistoryList();
           }
         }
 
@@ -4910,10 +5023,14 @@ Return ONLY valid JSON: {"georgianTranslation": "..."}`;
     }
 
     async function callGeminiMultimodalJson(parts) {
+      const scopeAtStart = localScope;
       const keys = getConfiguredGeminiKeys();
       if (!keys.length) throw new Error('Gemini API გასაღები არ წერია');
-      const models = ['gemini-2.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-2.5-flash-lite'];
+      const models = ['gemini-helium', 'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
       let lastErr = null;
+      try { activeHomeworkController?.abort(); } catch (_) {}
+      activeHomeworkController = new AbortController();
+      const signal = activeHomeworkController.signal;
 
       for (let k = 0; k < keys.length; k++) {
         const apiKey = keys[(activeKeyRoundRobin + k) % keys.length];
@@ -4922,14 +5039,18 @@ Return ONLY valid JSON: {"georgianTranslation": "..."}`;
             const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+              signal,
               body: JSON.stringify({
                 contents: [{ parts }],
-                generationConfig: { temperature: 0.2, responseMimeType: 'application/json' }
+                generationConfig: /^(gemini-helium|gemini-4-hydrogen)$/i.test(model)
+                  ? { responseMimeType: 'application/json', thinkingConfig: { thinkingLevel: 'MEDIUM' } }
+                  : { temperature: 0.2, responseMimeType: 'application/json' }
               })
             });
             if (res.ok) {
-              activeKeyRoundRobin = (activeKeyRoundRobin + k + 1) % keys.length;
               const data = await res.json();
+              if (localScope !== scopeAtStart || signal.aborted) return null;
+              activeKeyRoundRobin = (activeKeyRoundRobin + k + 1) % keys.length;
               const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
               recordAiUsage('gemini', false);
               return JSON.parse(text);
@@ -4937,10 +5058,12 @@ Return ONLY valid JSON: {"georgianTranslation": "..."}`;
             recordAiUsage('gemini', res.status === 429, `HTTP ${res.status}`);
             lastErr = new Error(`Gemini HTTP ${res.status}`);
           } catch (e) {
+            if (e?.name === 'AbortError') throw e;
             lastErr = e;
           }
         }
       }
+      if (localScope !== scopeAtStart || signal.aborted) return null;
       throw lastErr || new Error('Gemini AI მიუწვდომელია');
     }
 
@@ -4952,6 +5075,7 @@ Return ONLY valid JSON: {"georgianTranslation": "..."}`;
     }
 
     async function startHomeworkCheck() {
+      const scopeAtStart = localScope;
       if (getConfiguredGeminiKeys().length === 0) {
         updateHwGateUI();
         return;
@@ -4987,14 +5111,17 @@ Return ONLY valid JSON: {"promptText": "...", "answerText": "..."}`
         state.hwAnswerImages.forEach(img => parts.push({ inlineData: { mimeType: img.mimeType, data: img.data } }));
 
         const ocr = await callGeminiMultimodalJson(parts);
+        if (localScope !== scopeAtStart || !ocr) return;
         document.getElementById('hwConfirmPrompt').value = (ocr.promptText || promptText || '').trim();
         document.getElementById('hwConfirmAnswer').value = (ocr.answerText || answerText || '').trim();
         document.getElementById('hwConfirmCard')?.classList.remove('hidden');
         document.getElementById('hwConfirmCard')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
       } catch (err) {
-        showToast('ფოტოების წაკითხვა ვერ მოხერხდა — სცადე ხელახლა');
+        if (localScope === scopeAtStart && err?.name !== 'AbortError') {
+          showToast('ფოტოების წაკითხვა ვერ მოხერხდა — სცადე ხელახლა');
+        }
       } finally {
-        setHwLoading(false);
+        if (localScope === scopeAtStart) setHwLoading(false);
       }
     }
 
@@ -5014,6 +5141,7 @@ Return ONLY valid JSON: {"promptText": "...", "answerText": "..."}`
     }
 
     async function runHomeworkGrading(promptText, answerText) {
+      const scopeAtStart = localScope;
       const level = document.getElementById('hwLevelSelect')?.value || 'B1';
       const includeScore = !!document.getElementById('hwIncludeScoreToggle')?.checked;
 
@@ -5047,6 +5175,7 @@ Return ONLY valid JSON:
   "finalWords": [{"surface":"...","baseForm":"...","partOfSpeech":"არსებითი სახელი / ზმნა / ზედსართავი სახელი / ...","article":"der/die/das or empty","georgianMeaning":"...","synonyms":["..."]}]
 }`;
         const result = await callGeminiMultimodalJson([{ text: prompt }]);
+        if (localScope !== scopeAtStart || !result) return;
         const record = {
           id: 'hw_' + Date.now().toString(36),
           createdAt: Date.now(),
@@ -5059,21 +5188,78 @@ Return ONLY valid JSON:
         state.lastHwResult = record;
         state.hwHistory.unshift(record);
         state.hwHistory = state.hwHistory.slice(0, LIMITS.MAX_HW_HISTORY);
+        markHomeworkHistoryChanged();
         saveState();
         renderHwResult(record);
         renderHwHistoryList();
       } catch (err) {
-        showToast('დავალების გასწორება ვერ მოხერხდა — შეამოწმე API გასაღები');
+        if (localScope === scopeAtStart && err?.name !== 'AbortError') {
+          showToast('დავალების გასწორება ვერ მოხერხდა — შეამოწმე API გასაღები');
+        }
       } finally {
-        setHwLoading(false);
+        if (localScope === scopeAtStart) setHwLoading(false);
       }
     }
 
+    function isHomeworkSentenceBoundary(source, punctuationIndex, segmentStart = 0) {
+      const ch = source[punctuationIndex];
+      if (!/[.!?]/.test(ch || '')) return false;
+
+      const before = source.slice(segmentStart, punctuationIndex);
+      const after = source.slice(punctuationIndex + 1);
+      if (ch === '.') {
+        // Decimal values such as 2.5 are not sentence boundaries.
+        if (/\d$/.test(before) && /^\d/.test(after)) return false;
+        // Numbered-list markers (1. First..., 2. Second...) stay attached to their item.
+        if (/(?:^|\s)\d{1,2}$/.test(before) && /^\s/.test(after)) return false;
+        // Common German abbreviations should not split a sentence.
+        const tail = source.slice(Math.max(segmentStart, punctuationIndex - 12), punctuationIndex + 1).toLowerCase();
+        const abbreviations = ['z.b.', 'u.a.', 'bzw.', 'ca.', 'dr.', 'prof.', 'usw.', 'etc.', 'd.h.', 'evtl.', 'nr.', 'vgl.', 'bspw.', 'mio.', 'str.'];
+        if (abbreviations.some(abbr => tail.endsWith(abbr))) return false;
+      }
+
+      let nextIndex = punctuationIndex + 1;
+      while (nextIndex < source.length && /[\"'”’»)\]}]/.test(source[nextIndex])) nextIndex++;
+      return nextIndex >= source.length || /\s/.test(source[nextIndex]);
+    }
+
+    function getHomeworkSentenceRanges(sourceText) {
+      const source = String(sourceText || '').replace(/\r\n?/g, '\n').trim();
+      if (!source) return [];
+      const ranges = [];
+      let start = 0;
+      let i = 0;
+      while (i < source.length) {
+        const ch = source[i];
+        if (/[.!?]/.test(ch) && isHomeworkSentenceBoundary(source, i, start)) {
+          let end = i + 1;
+          while (end < source.length && /[\"'”’»)\]}]/.test(source[end])) end++;
+          if (source.slice(start, end).trim()) ranges.push({ start, end });
+          i = end;
+          while (i < source.length && /\s/.test(source[i])) i++;
+          start = i;
+          continue;
+        }
+        if (ch === '\n') {
+          const line = source.slice(start, i).trim();
+          // A number-only line such as "1." belongs with the sentence below it.
+          if (!/^\d{1,2}\.$/.test(line)) {
+            if (line) ranges.push({ start, end: i });
+            i++;
+            while (i < source.length && /\s/.test(source[i])) i++;
+            start = i;
+            continue;
+          }
+        }
+        i++;
+      }
+      if (source.slice(start).trim()) ranges.push({ start, end: source.length });
+      return ranges;
+    }
+
     function splitHomeworkSentences(text) {
-      const protectedText = String(text || '').replace(/(^|\s)(\d{1,2})\.(?=\s)/g, '$1$2\u0000');
-      return (protectedText.match(/[^.!?]+[.!?]+|[^.!?]+$/g) || [])
-        .map(x => x.replace(/\u0000/g, '.').trim())
-        .filter(Boolean);
+      const source = String(text || '').replace(/\r\n?/g, '\n').trim();
+      return getHomeworkSentenceRanges(source).map(range => source.slice(range.start, range.end).trim()).filter(Boolean);
     }
 
     function stripHtmlTags(html) {
@@ -5081,124 +5267,46 @@ Return ONLY valid JSON:
     }
 
     function renderHomeworkDiffList(segments, fallbackText) {
-      const items = [];
-      let currentHtml = '';
-      let plainTail = '';
-      let activeItemNumber = null;
-
-      const appendChunk = (rawText, className = '') => {
-        const str = String(rawText || '');
-        if (!str) return;
-        const safe = escapeHtml(str);
-        currentHtml += className ? `<span class="${className}">${safe}</span>` : safe;
-        plainTail += str;
-      };
-
-      const flushItem = () => {
-        const trimmed = currentHtml.trim();
-        if (trimmed) {
-          items.push(trimmed);
-        }
-        currentHtml = '';
-        plainTail = '';
-        activeItemNumber = null;
-      };
-
-      const checkNextNumberedItem = () => {
-        const match = plainTail.match(/(?:^|\s)(\d{1,2})\.\s*$/);
-        if (!match) return false;
-        const nextNum = Number(match[1]);
-        if (activeItemNumber !== null && nextNum !== activeItemNumber) {
-          const markerStartInTail = plainTail.lastIndexOf(match[0]);
-          const prefixTail = plainTail.slice(0, markerStartInTail);
-          const markerTail = plainTail.slice(markerStartInTail);
-
-          const plainSoFar = stripHtmlTags(currentHtml);
-          if (plainSoFar.endsWith(markerTail.trim()) && plainSoFar.length > markerTail.trim().length) {
-            const markerText = markerTail.trim();
-            const lastIdx = currentHtml.lastIndexOf(markerText);
-            if (lastIdx > 0) {
-              const beforeMarker = currentHtml.slice(0, lastIdx).trim();
-              const fromMarker = currentHtml.slice(lastIdx).trim();
-              if (beforeMarker) items.push(beforeMarker);
-              currentHtml = fromMarker;
-              plainTail = markerTail;
-              activeItemNumber = nextNum;
-              return true;
-            }
-          }
-          if (prefixTail.trim()) {
-            flushItem();
-            currentHtml = escapeHtml(markerTail.trimStart());
-            plainTail = markerTail.trimStart();
-            activeItemNumber = nextNum;
-            return true;
-          }
-        }
-        if (activeItemNumber === null) {
-          activeItemNumber = nextNum;
-        }
-        return false;
+      const chunks = [];
+      const addChunk = (text, className = '') => {
+        const value = String(text || '');
+        if (value) chunks.push({ text: value, className });
       };
 
       (Array.isArray(segments) ? segments : []).forEach(seg => {
         if (!seg || typeof seg !== 'object') return;
         if (seg.type === 'fix') {
-          if (seg.wrong) appendChunk(seg.wrong, 'line-through text-rose-600 bg-rose-50/80 rounded');
-          if (seg.wrong && seg.correct) appendChunk(' ');
-          if (seg.correct) {
-            appendChunk(seg.correct, 'text-emerald-700 font-bold bg-emerald-50/80 rounded');
-          }
+          if (seg.wrong) addChunk(seg.wrong, 'line-through text-rose-600 bg-rose-50/80 rounded');
+          if (seg.wrong && seg.correct) addChunk(' ');
+          if (seg.correct) addChunk(seg.correct, 'text-emerald-700 font-bold bg-emerald-50/80 rounded');
         } else if (seg.type === 'gap') {
-          if (seg.correct) appendChunk(seg.correct, 'text-indigo-700 font-semibold bg-indigo-50/80 rounded');
+          if (seg.correct) addChunk(seg.correct, 'text-indigo-700 font-semibold bg-indigo-50/80 rounded');
         } else {
-          const text = String(seg.text || '');
-          let i = 0;
-          while (i < text.length) {
-            const ch = text[i];
-            appendChunk(ch);
-            if (ch === '.') {
-              checkNextNumberedItem();
-            } else if (/[!?]/.test(ch) && activeItemNumber === null) {
-              const nextCh = text[i + 1] || '';
-              if (!nextCh || /\s/.test(nextCh)) {
-                flushItem();
-              }
-            }
-            i++;
-          }
+          addChunk(seg.text || '');
         }
       });
 
-      flushItem();
-      if (!items.length) return splitHomeworkSentences(fallbackText).map(x => escapeHtml(x));
+      const fullText = chunks.map(chunk => chunk.text).join('');
+      if (!fullText.trim()) return splitHomeworkSentences(fallbackText).map(escapeHtml);
 
-      const merged = [];
-      for (let i = 0; i < items.length; i++) {
-        const plainItem = stripHtmlTags(items[i]);
-        if (/^\d{1,2}\.$/.test(plainItem) && i + 1 < items.length) {
-          merged.push(`${items[i]} ${items[i + 1]}`);
-          i++;
-        } else {
-          merged.push(items[i]);
-        }
-      }
-      return merged;
-    }
+      const ranges = getHomeworkSentenceRanges(fullText);
+      if (!ranges.length) return [escapeHtml(fullText)];
 
-    function findExplanationsForSentence(sentenceHtml, mistakes) {
-      if (!Array.isArray(mistakes) || !mistakes.length) return [];
-      const plainSentence = stripHtmlTags(sentenceHtml).toLowerCase();
-      const numMatch = plainSentence.match(/^(\d{1,2})\.\s/);
-      const sentenceNum = numMatch ? Number(numMatch[1]) : null;
-
-      return mistakes.filter(m => {
-        if (!m || !m.explanation) return false;
-        if (sentenceNum && Number(m.sentence) === sentenceNum) return true;
-        const wrongNorm = String(m.wrong || '').trim().toLowerCase();
-        const corrNorm = String(m.correct || '').trim().toLowerCase();
-        return (wrongNorm && plainSentence.includes(wrongNorm)) || (corrNorm && plainSentence.includes(corrNorm));
-      });
+      return ranges.map(range => {
+        let offset = 0;
+        let html = '';
+        chunks.forEach(chunk => {
+          const chunkStart = offset;
+          const chunkEnd = offset + chunk.text.length;
+          offset = chunkEnd;
+          const overlapStart = Math.max(range.start, chunkStart);
+          const overlapEnd = Math.min(range.end, chunkEnd);
+          if (overlapStart >= overlapEnd) return;
+          const piece = escapeHtml(chunk.text.slice(overlapStart - chunkStart, overlapEnd - chunkStart));
+          html += chunk.className ? `<span class=\"${chunk.className}\">${piece}</span>` : piece;
+        });
+        return html.trim();
+      }).filter(Boolean);
     }
 
     function renderFinalWordButtons(text, finalWords) {
@@ -5303,6 +5411,7 @@ Return ONLY valid JSON:
 
     const homeworkWordCache = new Map();
     async function openHomeworkWord(button) {
+      const scopeAtStart = localScope;
       const word = button.dataset.word || button.textContent.trim();
       const card = button.closest('#hwCleanCorrected > div');
       const context = card ? card.textContent.trim() : word;
@@ -5317,12 +5426,18 @@ Return ONLY valid JSON:
           const prompt = `You are a German-Georgian vocabulary teacher. Analyze the German word exactly as used in this context: "${word}". Context: "${context}". Return ONLY JSON with surface, baseForm (for nouns include der/die/das; for verbs infinitive; adjectives dictionary form), partOfSpeech in Georgian, article (der/die/das or empty), georgianMeaning in Georgian, and synonyms (0-3 simple German synonyms; empty array if none). Be accurate; do not invent. JSON schema: {"surface":"","baseForm":"","partOfSpeech":"","article":"","georgianMeaning":"","synonyms":[]}`;
           try {
             info = await callGeminiMultimodalJson([{ text: prompt }]);
+            if (localScope !== scopeAtStart || !info) return;
             if (Array.isArray(info)) info = info[0];
             if (info && typeof info === 'object') homeworkWordCache.set(key, info);
-          } catch (e) { showToast('სიტყვის განმარტება ვერ ჩაიტვირთა. სცადე ხელახლა.'); return; }
+          } catch (e) {
+            if (localScope === scopeAtStart && e?.name !== 'AbortError') {
+              showToast('სიტყვის განმარტება ვერ ჩაიტვირთა. სცადე ხელახლა.');
+            }
+            return;
+          }
         }
       }
-      if (!info || typeof info !== 'object') return;
+      if (localScope !== scopeAtStart || !info || typeof info !== 'object') return;
       const lines = [
         `<div class="flex flex-wrap gap-2 mb-2"><span class="px-2 py-1 rounded-lg bg-slate-100 text-slate-700 text-xs font-semibold">${escapeHtml(info.partOfSpeech || 'სიტყვა')}</span>${info.article ? `<span class="px-2 py-1 rounded-lg bg-indigo-100 text-indigo-800 text-xs font-bold">${escapeHtml(info.article)}</span>` : ''}</div>`,
         `<div class="font-serif text-lg font-bold text-slate-900">${escapeHtml(info.baseForm || word)}</div>`,
@@ -5391,6 +5506,10 @@ Return ONLY valid JSON:
       renderHwHistoryList();
     }
 
+    function markHomeworkHistoryChanged() {
+      state.hwHistoryUpdatedAt = Math.max(Date.now(), (Number(state.hwHistoryUpdatedAt) || 0) + 1);
+    }
+
     function renderHwHistoryList() {
       const badge = document.getElementById('hwHistoryCountBadge');
       if (badge) badge.textContent = (state.hwHistory || []).length;
@@ -5422,7 +5541,12 @@ Return ONLY valid JSON:
     }
 
     function deleteHwHistoryItem(idx) {
-      state.hwHistory.splice(idx, 1);
+      const removed = state.hwHistory.splice(idx, 1)[0];
+      if (removed && state.lastHwResult?.id === removed.id) {
+        state.lastHwResult = null;
+        document.getElementById('hwResultCard')?.classList.add('hidden');
+      }
+      markHomeworkHistoryChanged();
       saveState();
       renderHwHistoryList();
     }
