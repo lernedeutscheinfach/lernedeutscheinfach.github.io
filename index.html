@@ -5329,7 +5329,27 @@ Return ONLY valid JSON:
       html += escapeHtml(String(text || '').slice(cursor));
       return html;
     }
+function findExplanationsForSentence(sentenceHtml, mistakes) {
+  if (!Array.isArray(mistakes) || !mistakes.length) return [];
 
+  const plainSentence = stripHtmlTags(sentenceHtml).toLowerCase();
+  const numMatch = plainSentence.match(/^(\d{1,2})\.\s/);
+  const sentenceNum = numMatch ? Number(numMatch[1]) : null;
+
+  return mistakes.filter(m => {
+    if (!m || !m.explanation) return false;
+
+    if (sentenceNum && Number(m.sentence) === sentenceNum) {
+      return true;
+    }
+
+    const wrongNorm = String(m.wrong || '').trim().toLowerCase();
+    const corrNorm = String(m.correct || '').trim().toLowerCase();
+
+    return (wrongNorm && plainSentence.includes(wrongNorm)) ||
+           (corrNorm && plainSentence.includes(corrNorm));
+  });
+}
     function renderHwResult(record) {
       const card = document.getElementById('hwResultCard');
       if (!card || !record?.result) return;
