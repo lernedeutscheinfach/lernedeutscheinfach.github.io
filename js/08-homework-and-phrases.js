@@ -131,7 +131,7 @@
 
       for (let k = 0; k < keys.length; k++) {
         const apiKey = keys[(activeKeyRoundRobin + k) % keys.length];
-        for (const model of models) {
+        for (const model of pickAvailableGeminiModels(apiKey, models)) {
           try {
             const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
               method: 'POST',
@@ -153,6 +153,7 @@
               return JSON.parse(text);
             }
             recordAiUsage('gemini', res.status === 429, `HTTP ${res.status}`);
+            await blockGeminiModelAfterError(apiKey, model, res.clone());
             lastErr = new Error(`Gemini HTTP ${res.status}`);
           } catch (e) {
             if (e?.name === 'AbortError') throw e;

@@ -399,6 +399,42 @@
       if (updated) saveState();
     }
 
+    // Remembers Gemini models that are temporarily unusable for a given key
+    // (daily/minute limit reached, or model not available), so the app skips them
+    // instead of failing on every request. Stored per key fingerprint in this browser.
+    const GEMINI_BLOCKS_STORAGE_KEY = 'lte_gemini_blocks_v1';
+
+    function loadGeminiBlocks() {
+      try {
+        const parsed = JSON.parse(localStorage.getItem(GEMINI_BLOCKS_STORAGE_KEY) || '{}');
+        return parsed && typeof parsed === 'object' ? parsed : {};
+      } catch (_) { return {}; }
+    }
+
+    function pickAvailableGeminiModels(apiKey, models) {
+      const blocks = loadGeminiBlocks();
+      const fp = String(apiKey || '').slice(-8);
+      const now = Date.now();
+      const available = models.filter(m => !(blocks[fp + '|' + m] > now));
+      // If every model is blocked, try them all anyway rather than failing outright.
+      return available.length > 0 ? available : models;
+    }
+
+    async function blockGeminiModelAfterError(apiKey, model, res) {
+      if (!res || (res.status !== 429 && res.status !== 404)) return;
+      let body = '';
+      try { body = await res.text(); } catch (_) {}
+      const isDaily = res.status === 429 && /PerDay|per day/i.test(body);
+      const ms = res.status === 404 ? 6 * 3600 * 1000 : (isDaily ? 3600 * 1000 : 60 * 1000);
+      try {
+        const blocks = loadGeminiBlocks();
+        const now = Date.now();
+        Object.keys(blocks).forEach(k => { if (!(blocks[k] > now)) delete blocks[k]; });
+        blocks[String(apiKey || '').slice(-8) + '|' + model] = now + ms;
+        localStorage.setItem(GEMINI_BLOCKS_STORAGE_KEY, JSON.stringify(blocks));
+      } catch (_) {}
+    }
+
     async function callGeminiWithFallbackModels(prompt, signal) {
       const geminiKeys = getConfiguredGeminiKeys();
       if (geminiKeys.length === 0) throw new Error('No Gemini API key');
@@ -463,8 +499,9 @@
           } catch (_) {}
         }
 
-        for (let mIdx = 0; mIdx < candidateModels.length; mIdx++) {
-          const model = candidateModels[mIdx];
+        const tryModels = pickAvailableGeminiModels(apiKey, candidateModels);
+        for (let mIdx = 0; mIdx < tryModels.length; mIdx++) {
+          const model = tryModels[mIdx];
           const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
 
           try {
@@ -502,6 +539,7 @@
               return parsedObj;
             }
 
+            await blockGeminiModelAfterError(apiKey, model, res.clone());
             let errDetail = `Gemini HTTP ${res.status}`;
             try {
               const errJson = await res.json();
