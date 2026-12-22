@@ -585,7 +585,7 @@ Return ONLY valid JSON: {"georgianTranslation": "..."}`;
           const strongModels = ['gemini-helium', 'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
           for (let kOffset = 0; kOffset < geminiKeys.length && !newKa; kOffset++) {
             const apiKey = geminiKeys[(activeKeyRoundRobin + kOffset) % geminiKeys.length];
-            for (const model of strongModels) {
+            for (const model of pickAvailableGeminiModels(apiKey, strongModels)) {
               try {
                 const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
                   method: 'POST',
@@ -611,6 +611,7 @@ Return ONLY valid JSON: {"georgianTranslation": "..."}`;
                   }
                 } else {
                   recordAiUsage('gemini', res.status === 429, `HTTP ${res.status}`);
+                  await blockGeminiModelAfterError(apiKey, model, res.clone());
                 }
               } catch (_) {}
             }
