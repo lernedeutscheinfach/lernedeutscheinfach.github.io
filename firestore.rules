@@ -1,0 +1,124 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return signedIn() && request.auth.uid == userId;
+    }
+
+    // Old 'texts' / 'savedWords' fields may stay on the document, but cannot be changed.
+    function legacyUntouched(data) {
+      return resource == null
+        ? !data.keys().hasAny(['texts', 'savedWords'])
+        : !data.diff(resource.data).affectedKeys().hasAny(['texts', 'savedWords']);
+    }
+
+    function validUserMeta(data) {
+      return data.keys().hasOnly([
+        'email', 'displayName', 'activeTextId', 'activeTextUpdatedAt',
+        'schemaVersion', 'updatedAt', 'hwHistory', 'hwHistoryUpdatedAt',
+        'texts', 'savedWords', 'deletedTextIds', 'deletedWordIds'
+      ])
+      && (!('email' in data) || (data.email is string && data.email.size() <= 320))
+      && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 120))
+      && (!('activeTextId' in data) || (data.activeTextId is string && data.activeTextId.size() <= 80))
+      && (!('activeTextUpdatedAt' in data) || (data.activeTextUpdatedAt is number && data.activeTextUpdatedAt >= 0))
+      && (!('updatedAt' in data) || (data.updatedAt is number && data.updatedAt >= 0))
+      && (!('hwHistory' in data) || (data.hwHistory is list && data.hwHistory.size() <= 100))
+      && (!('hwHistoryUpdatedAt' in data) || (data.hwHistoryUpdatedAt is number && data.hwHistoryUpdatedAt >= 0))
+      && (!('schemaVersion' in data) || (data.schemaVersion is int && data.schemaVersion >= 0 && data.schemaVersion <= 3))
+      && (!('deletedTextIds' in data) || (data.deletedTextIds is map && data.deletedTextIds.size() <= 1000))
+      && (!('deletedWordIds' in data) || (data.deletedWordIds is map && data.deletedWordIds.size() <= 5000))
+      && (
+        data.get('schemaVersion', 0) >= 2
+        ? legacyUntouched(data)
+        : (
+          data.get('texts', []) is list
+          && data.get('texts', []).size() <= 100
+          && data.get('savedWords', {}) is map
+          && data.get('savedWords', {}).size() <= 5000
+        )
+      );
+    }
+
+    match /users/{userId} {
+      allow read: if isOwner(userId);
+      allow create, update: if isOwner(userId) && validUserMeta(request.resource.data);
+      allow delete: if isOwner(userId);
+
+      match /words/{wordId} {
+        allow read: if isOwner(userId);
+        allow create, update: if isOwner(userId)
+          && request.resource.data.occId is string
+          && request.resource.data.occId.size() > 0
+          && request.resource.data.occId.size() <= 300
+          && request.resource.data.updatedAt is number
+          && request.resource.data.updatedAt >= 0
+          && request.resource.data.syncedAt is timestamp
+          && request.resource.data.keys().hasOnly([
+            'occId', 'textId', 'textTitle', 'sentenceIdx', 'tokenIdx', 'isPhrase',
+            'word', 'baseForm', 'article', 'partOfSpeech', 'rektion', 'georgianMeaning',
+            'sentence', 'sentenceTranslation', 'grammarNote', 'synonyms', 'companionSurface',
+            'color', 'startTokenIdx', 'endTokenIdx', 'updatedAt', 'syncedAt', 'deleted'
+          ])
+          && (!('word' in request.resource.data) || (request.resource.data.word is string && request.resource.data.word.size() <= 140))
+          && (!('georgianMeaning' in request.resource.data) || (request.resource.data.georgianMeaning is string && request.resource.data.georgianMeaning.size() <= 300))
+          && (!('color' in request.resource.data) || request.resource.data.color in ['yellow', 'orange', 'green', 'none'])
+          && (!('deleted' in request.resource.data) || request.resource.data.deleted is bool);
+        allow delete: if isOwner(userId);
+      }
+
+      match /texts/{textId} {
+        allow read: if isOwner(userId);
+        allow create, update: if isOwner(userId)
+          && request.resource.data.id is string
+          && request.resource.data.id.size() > 0
+          && request.resource.data.id.size() <= 80
+          && request.resource.data.syncedAt is timestamp
+          && (
+            request.resource.data.get('deleted', false) == true
+            || (
+              request.resource.data.title is string
+              && request.resource.data.title.size() <= 200
+              && request.resource.data.content is string
+              && request.resource.data.content.size() <= 25000
+            )
+          );
+        allow delete: if isOwner(userId);
+      }
+    }
+
+    match /sharedLexicon/{entryId} {
+      // Public read by document ID; collection enumeration is intentionally disabled.
+      allow get: if true;
+      allow list: if false;
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly([
+          'word', 'baseForm', 'article', 'partOfSpeech', 'rektion',
+          'georgianMeaning', 'sentenceTranslation', 'grammarNote',
+          'synonyms', 'companionSurface', 'source', 'updatedAt'
+        ])
+        && request.resource.data.word is string
+        && request.resource.data.word.size() > 0
+        && request.resource.data.word.size() <= 140
+        && request.resource.data.georgianMeaning is string
+        && request.resource.data.georgianMeaning.size() > 0
+        && request.resource.data.georgianMeaning.size() <= 300
+        && (!('baseForm' in request.resource.data) || (request.resource.data.baseForm is string && request.resource.data.baseForm.size() <= 180))
+        && (!('article' in request.resource.data) || (request.resource.data.article is string && request.resource.data.article.size() <= 16))
+        && (!('partOfSpeech' in request.resource.data) || (request.resource.data.partOfSpeech is string && request.resource.data.partOfSpeech.size() <= 80))
+        && (!('rektion' in request.resource.data) || (request.resource.data.rektion is string && request.resource.data.rektion.size() <= 120))
+        && (!('sentenceTranslation' in request.resource.data) || (request.resource.data.sentenceTranslation is string && request.resource.data.sentenceTranslation.size() <= 800))
+        && (!('grammarNote' in request.resource.data) || (request.resource.data.grammarNote is string && request.resource.data.grammarNote.size() <= 600))
+        && (!('source' in request.resource.data) || (request.resource.data.source is string && request.resource.data.source.size() <= 32))
+        && (!('updatedAt' in request.resource.data) || (request.resource.data.updatedAt is number && request.resource.data.updatedAt >= 0))
+        && (!('synonyms' in request.resource.data) || (request.resource.data.synonyms is list && request.resource.data.synonyms.size() <= 4))
+        && (!('companionSurface' in request.resource.data) || (request.resource.data.companionSurface is list && request.resource.data.companionSurface.size() <= 4));
+      allow update, delete: if false;
+    }
+  }
+}
