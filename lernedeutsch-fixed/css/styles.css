@@ -1,0 +1,158 @@
+    body {
+      font-family: 'Noto Sans Georgian', 'Inter', sans-serif;
+      background-color: #FAF9F6;
+      color: #1E293B;
+    }
+
+    /* Single-column distraction-free reading layout */
+    .reading-prose {
+      font-family: 'Lora', Georgia, serif;
+      font-size: 1.26rem;
+      line-height: 1.95;
+      letter-spacing: 0.01em;
+      color: #1E293B;
+    }
+
+    @media (max-width: 640px) {
+      .reading-prose {
+        font-size: 1.13rem;
+        line-height: 1.88;
+      }
+    }
+
+    /* Interactive word tokens */
+    .word-token {
+      display: inline;
+      padding: 1px;
+      margin: 0 -1px;
+      border-radius: 5px;
+      cursor: pointer;
+      transition: background-color 0.14s ease, box-shadow 0.14s ease, color 0.14s ease;
+      box-decoration-break: clone;
+      -webkit-box-decoration-break: clone;
+      border-bottom: 2px solid transparent;
+    }
+
+    .word-token:hover {
+      background-color: rgba(79, 70, 229, 0.11);
+    }
+
+    /* Pastel vocabulary status highlights */
+    .hl-yellow {
+      background-color: #FEF08A;
+      border-bottom-color: #EAB308;
+      color: #713F12;
+    }
+    .hl-yellow:hover { background-color: #FDE047; }
+
+    .hl-orange {
+      background-color: #FED7AA;
+      border-bottom-color: #F97316;
+      color: #7C2D12;
+    }
+    .hl-orange:hover { background-color: #FDBA74; }
+
+    .hl-green {
+      background-color: #BBF7D0;
+      border-bottom-color: #22C55E;
+      color: #14532D;
+    }
+    .hl-green:hover { background-color: #86EFAC; }
+
+    /* Active clicked word & companion separable prefix / governed preposition */
+    .word-active-primary {
+      background-color: #E0E7FF !important;
+      color: #1E1B4B !important;
+      outline: 2px solid #4F46E5;
+      outline-offset: 1px;
+      font-weight: 500;
+    }
+
+    .word-active-companion {
+      background-color: #EDE9FE !important;
+      color: #3B0764 !important;
+      border-bottom: 2.5px dashed #7C3AED !important;
+      outline: 1.5px solid rgba(124, 58, 237, 0.5);
+      outline-offset: 1px;
+    }
+
+    /* Subtle sentence highlight */
+    .sentence-active {
+      background-color: rgba(79, 70, 229, 0.045);
+      border-radius: 6px;
+      box-decoration-break: clone;
+      -webkit-box-decoration-break: clone;
+    }
+
+    /* Phrase / multi-word highlight */
+    .phrase-hl-yellow {
+      background-color: rgba(254, 240, 138, 0.65);
+      border-bottom: 2px solid #EAB308;
+      border-radius: 4px;
+    }
+    .phrase-hl-orange {
+      background-color: rgba(254, 215, 170, 0.65);
+      border-bottom: 2px solid #F97316;
+      border-radius: 4px;
+    }
+    .phrase-hl-green {
+      background-color: rgba(187, 247, 208, 0.65);
+      border-bottom: 2px solid #22C55E;
+      border-radius: 4px;
+    }
+
+    /* Inline Floating Popover Dictionary */
+    #wordPopover {
+      position: fixed;
+      z-index: 50;
+      width: 390px;
+      max-width: calc(100vw - 24px);
+      background: #FFFFFF;
+      border: 1px solid #E2E8F0;
+      border-radius: 16px;
+      box-shadow: 0 20px 40px -10px rgba(15, 23, 42, 0.22), 0 4px 16px -3px rgba(15, 23, 42, 0.08);
+      transition: opacity 0.15s ease, transform 0.15s ease;
+    }
+
+    #wordPopover.popover-hidden {
+      opacity: 0;
+      pointer-events: none;
+      transform: translateY(4px) scale(0.98);
+    }
+
+    #wordPopover.popover-visible {
+      opacity: 1;
+      pointer-events: auto;
+      transform: translateY(0) scale(1);
+    }
+
+    #popoverArrow {
+      position: absolute;
+      width: 12px;
+      height: 12px;
+      background: #FFFFFF;
+      transform: rotate(45deg);
+    }
+
+    #wordPopover[data-placement="bottom"] #popoverArrow {
+      top: -7px;
+      border-left: 1px solid #E2E8F0;
+      border-top: 1px solid #E2E8F0;
+    }
+
+    #wordPopover[data-placement="top"] #popoverArrow {
+      bottom: -7px;
+      border-right: 1px solid #E2E8F0;
+      border-bottom: 1px solid #E2E8F0;
+    }
+
+    @keyframes shimmer {
+      0% { background-position: -200% 0; }
+      100% { background-position: 200% 0; }
+    }
+    .shimmer {
+      background: linear-gradient(90deg, #f1f5f9 25%, #e2e8f0 50%, #f1f5f9 75%);
+      background-size: 200% 100%;
+      animation: shimmer 1.25s infinite linear;
+    }
+  
