@@ -204,12 +204,7 @@
       'Oft müssen die Jugendlichen lange auf einen Platz warten.': 'ხშირად ახალგაზრდებს დიდხანს უწევთ ადგილის ლოდინი.'
     };
 
-    const SEPARABLE_PREFIXES = [
-      'zusammen', 'zurück', 'weiter', 'statt', 'teil', 'fest', 'raus', 'rein',
-      'nach', 'vor', 'weg', 'los', 'hin', 'her', 'ein', 'bei', 'auf', 'aus',
-      'an', 'ab', 'um', 'zu', 'mit'
-    ];
-
+    // Georgian meanings shown offline when the local analysis finds the same government.
     const VERB_REKTION_RULES = [
       { stem: 'warten', prep: 'auf', formula: 'warten auf + Akkusativ', meaning: 'ლოდინი' },
       { stem: 'wartet', prep: 'auf', formula: 'warten auf + Akkusativ', meaning: 'ლოდინი' },
@@ -498,8 +493,7 @@ Wir wünschen Ihnen viel Freude beim Lesen und viel Erfolg beim Deutschlernen!`
     }
 
     function clearPrivateViews() {
-      try { activeFetchController?.abort(); } catch (_) {}
-      try { activeHomeworkController?.abort(); } catch (_) {}
+      try { abortActiveAnalyses(); } catch (_) {}
       if (typeof homeworkWordCache !== 'undefined') homeworkWordCache.clear();
       closePopover();
       closeNewTextModal();

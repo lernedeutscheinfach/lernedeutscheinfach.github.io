@@ -119,36 +119,35 @@
       document.getElementById('hwResultCard')?.classList.add('hidden');
     }
 
-    async function callGeminiMultimodalJson(parts) {
+    // Homework jobs replace each other; word lookups run beside them and never cancel them.
+    async function callGeminiMultimodalJson(parts, { wordLookup = false } = {}) {
       const scopeAtStart = localScope;
       const keys = getConfiguredGeminiKeys();
       if (!keys.length) throw new Error('Gemini API გასაღები არ წერია');
       const models = ['gemini-helium', 'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
       let lastErr = null;
-      try { activeHomeworkController?.abort(); } catch (_) {}
-      activeHomeworkController = new AbortController();
-      const signal = activeHomeworkController.signal;
+      const job = new AbortController();
+      if (wordLookup) activeAnalysisControllers.add(job);
+      else {
+        activeHomeworkController?.abort();
+        activeHomeworkController = job;
+      }
+      const signal = job.signal;
 
       for (let k = 0; k < keys.length; k++) {
         const apiKey = keys[(activeKeyRoundRobin + k) % keys.length];
         for (const model of pickAvailableGeminiModels(apiKey, models)) {
+          const attempt = new AbortController();
+          const cancel = () => attempt.abort();
+          signal.addEventListener('abort', cancel);
+          const timer = setTimeout(cancel, wordLookup ? GEMINI_ATTEMPT_TIMEOUT_MS : 120000);
           try {
-            const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
-              signal,
-              body: JSON.stringify({
-                contents: [{ parts }],
-                generationConfig: /^(gemini-helium|gemini-4-hydrogen)$/i.test(model)
-                  ? { responseMimeType: 'application/json', thinkingConfig: { thinkingLevel: 'MEDIUM' } }
-                  : { temperature: 0.2, responseMimeType: 'application/json' }
-              })
-            });
+            const res = await postGemini(apiKey, model, parts, attempt.signal);
             if (res.ok) {
               const data = await res.json();
               if (localScope !== scopeAtStart || signal.aborted) return null;
               activeKeyRoundRobin = (activeKeyRoundRobin + k + 1) % keys.length;
-              const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
+              const text = geminiText(data) || '{}';
               recordAiUsage('gemini', false);
               return JSON.parse(text);
             }
@@ -156,8 +155,11 @@
             await blockGeminiModelAfterError(apiKey, model, res.clone());
             lastErr = new Error(`Gemini HTTP ${res.status}`);
           } catch (e) {
-            if (e?.name === 'AbortError') throw e;
+            if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
             lastErr = e;
+          } finally {
+            clearTimeout(timer);
+            signal.removeEventListener('abort', cancel);
           }
         }
       }
@@ -171,6 +173,8 @@
       if (label) label.textContent = text;
       if (card) card.classList.toggle('hidden', !show);
     }
+
+    let homeworkRunId = 0;
 
     async function startHomeworkCheck() {
       const scopeAtStart = localScope;
@@ -195,6 +199,7 @@
         return;
       }
 
+      const runId = ++homeworkRunId;
       setHwLoading(true, 'ვკითხულობ ფოტოებს და ვამზადებ დაბეჭდილ ვერსიას...');
       try {
         const parts = [{
@@ -219,7 +224,7 @@ Return ONLY valid JSON: {"promptText": "...", "answerText": "..."}`
           showToast('ფოტოების წაკითხვა ვერ მოხერხდა — სცადე ხელახლა');
         }
       } finally {
-        if (localScope === scopeAtStart) setHwLoading(false);
+        if (localScope === scopeAtStart && runId === homeworkRunId) setHwLoading(false);
       }
     }
 
@@ -243,6 +248,7 @@ Return ONLY valid JSON: {"promptText": "...", "answerText": "..."}`
       const level = document.getElementById('hwLevelSelect')?.value || 'B1';
       const includeScore = !!document.getElementById('hwIncludeScoreToggle')?.checked;
 
+      const runId = ++homeworkRunId;
       setHwLoading(true, 'ვასწორებ დავალებას მასწავლებელივით...');
       try {
         const prompt = `Act as a warm, thorough, real German teacher explaining everything to a Georgian-speaking student at CEFR level ${level}.
@@ -295,7 +301,7 @@ Return ONLY valid JSON:
           showToast('დავალების გასწორება ვერ მოხერხდა — შეამოწმე API გასაღები');
         }
       } finally {
-        if (localScope === scopeAtStart) setHwLoading(false);
+        if (localScope === scopeAtStart && runId === homeworkRunId) setHwLoading(false);
       }
     }
 
@@ -528,7 +534,10 @@ function findExplanationsForSentence(sentenceHtml, mistakes) {
     }
 
     const homeworkWordCache = new Map();
+    const homeworkWordPending = new Map();
+    let homeworkWordClickId = 0;
     async function openHomeworkWord(button) {
+      const clickId = ++homeworkWordClickId;
       const scopeAtStart = localScope;
       const word = button.dataset.word || button.textContent.trim();
       const card = button.closest('#hwCleanCorrected > div');
@@ -543,7 +552,13 @@ function findExplanationsForSentence(sentenceHtml, mistakes) {
           showToast(`მუშავდება სიტყვის „${word}“ განმარტება...`);
           const prompt = `You are a German-Georgian vocabulary teacher. Analyze the German word exactly as used in this context: "${word}". Context: "${context}". Return ONLY JSON with surface, baseForm (for nouns include der/die/das; for verbs infinitive; adjectives dictionary form), partOfSpeech in Georgian, article (der/die/das or empty), georgianMeaning in Georgian, and synonyms (0-3 simple German synonyms; empty array if none). Be accurate; do not invent. JSON schema: {"surface":"","baseForm":"","partOfSpeech":"","article":"","georgianMeaning":"","synonyms":[]}`;
           try {
-            info = await callGeminiMultimodalJson([{ text: prompt }]);
+            let pending = homeworkWordPending.get(key);
+            if (!pending) {
+              pending = callGeminiMultimodalJson([{ text: prompt }], { wordLookup: true })
+                .finally(() => homeworkWordPending.delete(key));
+              homeworkWordPending.set(key, pending);
+            }
+            info = await pending;
             if (localScope !== scopeAtStart || !info) return;
             if (Array.isArray(info)) info = info[0];
             if (info && typeof info === 'object') homeworkWordCache.set(key, info);
@@ -555,7 +570,7 @@ function findExplanationsForSentence(sentenceHtml, mistakes) {
           }
         }
       }
-      if (localScope !== scopeAtStart || !info || typeof info !== 'object') return;
+      if (localScope !== scopeAtStart || clickId !== homeworkWordClickId || !info || typeof info !== 'object') return;
       const lines = [
         `<div class="flex flex-wrap gap-2 mb-2"><span class="px-2 py-1 rounded-lg bg-slate-100 text-slate-700 text-xs font-semibold">${escapeHtml(info.partOfSpeech || 'სიტყვა')}</span>${info.article ? `<span class="px-2 py-1 rounded-lg bg-indigo-100 text-indigo-800 text-xs font-bold">${escapeHtml(info.article)}</span>` : ''}</div>`,
         `<div class="font-serif text-lg font-bold text-slate-900">${escapeHtml(info.baseForm || word)}</div>`,
@@ -587,6 +602,11 @@ function findExplanationsForSentence(sentenceHtml, mistakes) {
       if (!mw) return;
       if (Object.keys(state.savedWords).length >= LIMITS.MAX_SAVED_WORDS) {
         showToast('ლექსიკონის ლიმიტი ამოიწურა');
+        return;
+      }
+      const wanted = mw.baseForm || mw.word || '';
+      if (Object.values(state.savedWords).some(w => w.textId === 'homework' && w.baseForm === wanted)) {
+        showToast('ეს სიტყვა უკვე ლექსიკონშია');
         return;
       }
       const occId = `hw::${Date.now().toString(36)}_${idx}`;
@@ -696,26 +716,22 @@ function findExplanationsForSentence(sentenceHtml, mistakes) {
       if (phraseTokens.length === 0) return null;
 
       const sentenceSpans = Array.from(document.querySelectorAll('#readingCanvas .sentence-span'));
-      const exactLower = phrase.trim().toLowerCase();
 
-      // 1. Try exact substring match inside any sentence
+      // 1. The same words next to each other in one sentence.
       for (const span of sentenceSpans) {
-        const sIdx = Number(span.dataset.sIdx);
         const tokens = Array.from(span.querySelectorAll('.word-token'));
-        const sentenceText = tokens[0]?.dataset.sentence || span.textContent.trim();
-        if (sentenceText.toLowerCase().includes(exactLower)) {
-          const matchedTokens = tokens.filter(tok => phraseTokens.includes(normalizeGerman(tok.dataset.word)));
-          const first = matchedTokens[0] || tokens[0];
-          const last = matchedTokens[matchedTokens.length - 1] || first;
-          return {
-            sentence: sentenceText,
-            sentenceIdx: sIdx,
-            startTokenIdx: Number(first.dataset.tIdx),
-            endTokenIdx: Number(last.dataset.tIdx),
-            rect: first.getBoundingClientRect(),
-            element: first
-          };
-        }
+        const norms = tokens.map(t => normalizeGerman(t.dataset.word));
+        const start = norms.findIndex((_, i) => phraseTokens.every((p, j) => norms[i + j] === p));
+        if (start < 0) continue;
+        const first = tokens[start];
+        return {
+          sentence: first.dataset.sentence,
+          sentenceIdx: Number(span.dataset.sIdx),
+          startTokenIdx: Number(first.dataset.tIdx),
+          endTokenIdx: Number(tokens[start + phraseTokens.length - 1].dataset.tIdx),
+          rect: first.getBoundingClientRect(),
+          element: first
+        };
       }
 
       // 2. Fallback: find sentence with highest overlap of meaningful phrase words
@@ -808,7 +824,7 @@ function findExplanationsForSentence(sentenceHtml, mistakes) {
           baseForm: phrase,
           article: '',
           partOfSpeech: 'ფრაზა / გამოთქმა',
-          rektion: '',
+          rektion: Morph.analyzePhrase(phrase, phrase)?.rektion || '',
           georgianMeaning: getConfiguredGeminiKeys().length > 0 ? 'მუშავდება AI-ით...' : 'დააჭირეთ „✎ შეცვლა“-ს ან ჩართეთ AI',
           sentenceTranslation: '—',
           grammarNote: 'ხელით დამატებული ფრაზა / იდიომა.',

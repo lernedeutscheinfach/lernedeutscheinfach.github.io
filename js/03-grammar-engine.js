@@ -9,110 +9,79 @@
       return null;
     }
 
-    function detectSeparableVerbCompanion(word, sentenceTokens) {
-      const lower = normalizeGerman(word);
-      if (!SEPARABLE_PREFIXES.includes(lower) || !Array.isArray(sentenceTokens)) return null;
-      const words = sentenceTokens.filter(t => t.type === 'word');
-      if (words.length < 2) return null;
-      // Conservative: only a clause-final prefix with a known verb form.
-      // This is a heuristic, not a complete German parser.
-      const idx = words.findIndex(t => normalizeGerman(t.text) === lower);
-      if (idx < 1) return null;
-      const target = words[idx];
-      const pos = sentenceTokens.indexOf(target);
-      const after = sentenceTokens.slice(pos + 1);
-      if (after.some(t => t.type === 'word' && !/^(und|oder|aber|denn)$/i.test(t.text))) return null;
-      if (after.length && !/^[\s.!?,;:»”"'’\])}]*$/.test(after[0].text || '')) return null;
-      const before = sentenceTokens.slice(0, pos);
-      let clauseStart = 0;
-      for (let i = 0; i < before.length; i++) {
-        if (before[i].type === 'sep' && /[,;.!?]/.test(before[i].text)) clauseStart = i + 1;
-      }
-      const clauseWords = before.slice(clauseStart).filter(t => t.type === 'word');
-      // Explicit pairs avoid treating a preposition as a prefix merely because it occurs.
-      const pairs = {
-        auf: ['steht','stehe','stehst','stehen','stand','standen','macht','mache','machst','machen','ruft','rufe','rufst','rufen','wacht','wache','wachen','hört','höre','hören'],
-        vor: ['stellt','stelle','stellst','stellen','kommt','komme','kommst','kommen','liest','lese','lesen','schlägt','schlage','schlagen'],
-        nach: ['fragt','frage','fragst','fragen','denkt','denke','denken','sieht','sehe','sehen'],
-        an: ['kommt','komme','kommst','kommen','ruft','rufe','rufen','fängt','fange','fangen','zieht','ziehe','ziehen'],
-        aus: ['geht','gehe','gehst','gehen','macht','mache','machen','steigt','steige','steigen','sieht','sehe','sehen'],
-        ein: ['kauft','kaufe','kaufen','steigt','steige','steigen','lädt','lade','laden','schläft','schlafe','schlafen'],
-        mit: ['kommt','komme','kommst','kommen','macht','mache','machen','nimmt','nehme','nehmen'],
-        zurück: ['kommt','komme','kommst','kommen','geht','gehe','gehen','fährt','fahre','fahren'],
-        weg: ['geht','gehe','gehst','gehen','fährt','fahre','fahren','nimmt','nehme','nehmen'],
-        zu: ['hört','höre','hörst','hören','macht','mache','machen','sieht','sehe','sehen'],
-        teil: ['nimmt','nehme','nehmen'], statt: ['findet','finde','finden']
-      };
-      const forms = pairs[lower];
-      if (!forms) return null;
-      const verb = clauseWords.find(t => forms.includes(normalizeGerman(t.text)));
-      if (!verb) return null;
-      const verbNorm = normalizeGerman(verb.text);
-      return { companionWords: [verb.text], reconstructedBase: `${lower}·${verbNorm}`,
-        note: `შესაძლო მოცილებული თავსართი: ${lower}·${verbNorm}. გადაამოწმეთ კონტექსტში.` };
+    function aiPlaceholderMeaning() {
+      return getConfiguredGeminiKeys().length > 0 ? 'მუშავდება AI-ით...' : 'დააჭირეთ „✎ შეცვლა“-ს ან ჩართეთ AI';
     }
 
-    function analyzeLocally(word, sentence, sentenceTokens) {
+    // Position of a word among the word tokens of a sentence; -1 when it is not a token of it.
+    function findWordIndex(word, tokens, tokenIdx) {
+      const words = tokens.filter(t => t.type === 'word');
       const norm = normalizeGerman(word);
-      const builtin = BUILTIN_LEXICON[norm];
+      if (Number.isInteger(tokenIdx)) {
+        return words[tokenIdx] && normalizeGerman(words[tokenIdx].text) === norm ? tokenIdx : -1;
+      }
+      return words.findIndex(t => normalizeGerman(t.text) === norm);
+    }
+
+    // Lexical unit (e.g. "leicht·fallen") of a clicked word or a selected phrase.
+    function getLexicalUnit(word, sentence, isPhrase = false, tokenIdx) {
+      if (isPhrase) return Morph.analyzePhrase(word, sentence);
+      const idx = findWordIndex(word, tokenizeGermanSentence(sentence), tokenIdx);
+      return idx < 0 ? null : Morph.analyzeWord(sentence, idx);
+    }
+
+    const CONTEXT_FREE_BUILTIN_POS = /არსებითი|საკუთარი|კავშირი|ზმნიზედა/;
+
+    function analyzeLocally(word, sentence, sentenceTokens, tokenIdx) {
+      const norm = normalizeGerman(word);
+      const curatedSentence = Boolean(BUILTIN_SENTENCES[sentence.trim()]);
+      const builtin = Object.prototype.hasOwnProperty.call(BUILTIN_LEXICON, norm) ? BUILTIN_LEXICON[norm] : null;
       const sentTranslation = BUILTIN_SENTENCES[sentence.trim()] || 'წინადადების დეტალური თარგმანისთვის დააკავშირეთ Gemini AI ან შეცვალეთ მნიშვნელობა ხელით.';
 
-      if (builtin) {
+      // The built-in lexicon was written for the welcome text. Elsewhere only entries
+      // that do not depend on context are reused, without government or companions.
+      if (builtin && (curatedSentence || CONTEXT_FREE_BUILTIN_POS.test(builtin.partOfSpeech || ''))) {
         return {
           word,
           baseForm: builtin.baseForm,
           article: builtin.article || '',
           partOfSpeech: builtin.partOfSpeech || '',
-          rektion: builtin.rektion || '',
+          rektion: curatedSentence ? builtin.rektion || '' : '',
           georgianMeaning: builtin.georgianMeaning,
           sentenceTranslation: sentTranslation,
-          grammarNote: builtin.grammarNote || '',
-          companionSurface: builtin.companionSurface || [],
+          grammarNote: curatedSentence ? builtin.grammarNote || '' : '',
+          companionSurface: curatedSentence ? builtin.companionSurface || [] : [],
           source: 'builtin'
         };
       }
 
-      const sep = detectSeparableVerbCompanion(word, sentenceTokens);
-      if (sep) {
+      const idx = findWordIndex(word, sentenceTokens, tokenIdx);
+      const unit = idx < 0 ? null : Morph.analyzeWord(sentence, idx);
+      const isCapitalized = /^[A-ZÄÖÜ]/.test(word) && idx !== 0;
+
+      if (unit && (unit.confidence === 'high' || !/^[A-ZÄÖÜ]/.test(word))) {
+        const partOfSpeech = unit.kind === 'adjective' ? 'ზედსართავი სახელი'
+          : (unit.particle ? 'თავსართმოცილებადი ზმნა' : 'ზმნა');
         return {
           word,
-          baseForm: sep.reconstructedBase,
+          baseForm: unit.baseForm,
           article: '',
-          partOfSpeech: 'თავსართმოცილებადი ზმნა',
-          rektion: '',
-          georgianMeaning: 'მოცილებული ზმნის თავსართი',
+          partOfSpeech,
+          rektion: unit.rektion || '',
+          georgianMeaning: VERB_REKTION_RULES.find(r => r.formula === unit.rektion)?.meaning || aiPlaceholderMeaning(),
           sentenceTranslation: sentTranslation,
-          grammarNote: sep.note,
-          companionSurface: sep.companionWords,
+          grammarNote: unit.rektion ? `მართვა: ${unit.rektion}.` : `საწყისი ფორმა: ${unit.baseForm}.`,
+          companionSurface: (unit.companions || []).filter(c => normalizeGerman(c) !== norm),
           source: 'heuristic'
         };
       }
 
-      const rektionRule = VERB_REKTION_RULES.find(r => norm.startsWith(r.stem));
-      if (rektionRule) {
-        const prepTok = rektionRule.prep
-          ? sentenceTokens.find(t => t.type === 'word' && normalizeGerman(t.text) === rektionRule.prep)
-          : null;
-        return {
-          word,
-          baseForm: rektionRule.formula.split(' ')[0],
-          article: '',
-          partOfSpeech: 'ზმნა მართვით',
-          rektion: rektionRule.formula,
-          georgianMeaning: rektionRule.meaning,
-          sentenceTranslation: sentTranslation,
-          grammarNote: `ზმნის მართვა: ${rektionRule.formula}.`,
-          companionSurface: prepTok ? [prepTok.text] : [],
-          source: 'heuristic'
-        };
-      }
-
-      const isCapitalized = /^[A-ZÄÖÜ]/.test(word) && sentenceTokens.find(t => t.type === 'word')?.text !== word;
+      // Only suffixes that reliably determine the gender are used.
       let guessedArticle = '';
       if (isCapitalized) {
-        if (/(ung|heit|keit|schaft|tät|ion|ik|ur)$/.test(norm)) guessedArticle = 'die';
-        else if (/(chen|lein|ment|um|tum)$/.test(norm)) guessedArticle = 'das';
-        else if (/(ling|ismus|er)$/.test(norm)) guessedArticle = 'der';
+        if (/(ung|heit|keit|schaft|tät|ion)$/.test(norm)) guessedArticle = 'die';
+        else if (/(chen|lein)$/.test(norm)) guessedArticle = 'das';
+        else if (/(ling|ismus)$/.test(norm)) guessedArticle = 'der';
       }
 
       return {
@@ -121,7 +90,7 @@
         article: guessedArticle,
         partOfSpeech: isCapitalized ? 'არსებითი სახელი / სახელი' : 'სიტყვა',
         rektion: '',
-        georgianMeaning: getConfiguredGeminiKeys().length > 0 ? 'მუშავდება AI-ით...' : 'დააჭირეთ „✎ შეცვლა“-ს ან ჩართეთ AI',
+        georgianMeaning: aiPlaceholderMeaning(),
         sentenceTranslation: sentTranslation,
         grammarNote: isCapitalized
           ? 'გერმანულში ყველა არსებითი სახელი იწყება დიდი ასოთი.'
@@ -131,9 +100,28 @@
       };
     }
 
-    let activeFetchController = null;
+    const activeAnalysisControllers = new Set();
+    const inFlightAnalyses = new Map();
+    const paragraphsInFlight = new Set();
+    const freeFallbackMemory = new Map();
     let activeHomeworkController = null;
     let activeKeyRoundRobin = 0;
+
+    // Used when the signed-in account changes; a new click never cancels a paid request.
+    function abortActiveAnalyses() {
+      activeAnalysisControllers.forEach(c => c.abort());
+      activeAnalysisControllers.clear();
+      inFlightAnalyses.clear();
+      paragraphsInFlight.clear();
+      freeFallbackMemory.clear();
+      activeHomeworkController?.abort();
+    }
+
+    function fetchWithTimeout(url, options = {}, ms = 8000) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), ms);
+      return fetch(url, { ...options, signal: controller.signal }).finally(() => clearTimeout(timer));
+    }
 
     function getConfiguredGeminiKeys() {
       return (state.geminiKey || '')
@@ -247,24 +235,41 @@
       return '';
     }
 
-    function lookupLocalCache(word, sentence) {
+    // The first occurrence keeps the original key format; later occurrences of the
+    // same word in one sentence get their own entry.
+    function getAnalysisCacheKey(word, cleanSent, tokenIdx) {
+      const norm = normalizeGerman(word);
+      let occurrence = 0;
+      if (Number.isInteger(tokenIdx) && tokenIdx > 0) {
+        occurrence = tokenizeGermanSentence(cleanSent).filter(t => t.type === 'word')
+          .slice(0, tokenIdx).filter(t => normalizeGerman(t.text) === norm).length;
+      }
+      return `${norm}${occurrence ? `#${occurrence}` : ''}::${cleanSent}`;
+    }
+
+    function isReusableCacheEntry(entry) {
+      return Boolean(entry) && typeof entry === 'object' && entry.source !== 'free-translate' && entry.source !== 'groq';
+    }
+
+    const isNounEntry = entry => Boolean(entry.article) || /არსებითი|საკუთარი/.test(entry.partOfSpeech || '');
+
+    function lookupLocalCache(word, sentence, { isPhrase = false, tokenIdx } = {}) {
       const normW = normalizeGerman(word);
       const cleanS = cleanSentenceKey(sentence);
-      const exactKey = `${normW}::${cleanS}`;
+      const unit = getLexicalUnit(word, cleanS, isPhrase, tokenIdx);
       const existingSentKa = getBestSavedSentenceTranslation(cleanS);
 
-      if (state.aiCache[exactKey] && state.aiCache[exactKey].source !== 'free-translate' && state.aiCache[exactKey].source !== 'groq') {
-        const hit = { ...state.aiCache[exactKey] };
-        if (existingSentKa) {
-          hit.sentenceTranslation = existingSentKa;
-        }
-        return hit;
+      // An answer that contradicts a certain local lemma is queried again.
+      const exact = state.aiCache[getAnalysisCacheKey(word, cleanS, tokenIdx)];
+      if (isReusableCacheEntry(exact) && !Morph.conflicts(unit, exact.baseForm)) {
+        const hit = Morph.reconcile(exact, unit, normW);
+        return { ...hit, sentenceTranslation: existingSentKa || hit.sentenceTranslation };
       }
 
-      const paraFallbackKey = `${normW}::__para__`;
-      if (state.aiCache[paraFallbackKey] && state.aiCache[paraFallbackKey].source !== 'free-translate' && state.aiCache[paraFallbackKey].source !== 'groq') {
-        const hit = state.aiCache[paraFallbackKey];
-        return { ...hit, sentenceTranslation: existingSentKa };
+      // Across sentences only nouns are reused: verbs and particles depend on context.
+      const other = state.aiCache[`${normW}::__para__`];
+      if (!isPhrase && !unit && isReusableCacheEntry(other) && isNounEntry(other)) {
+        return { ...other, sentenceTranslation: existingSentKa };
       }
       return null;
     }
@@ -282,7 +287,7 @@
       for (const term of candidates) {
         try {
           const url = `https://de.wiktionary.org/w/api.php?action=query&prop=revisions&rvprop=content&rvslots=main&format=json&origin=*&titles=${encodeURIComponent(term)}`;
-          const res = await fetch(url);
+          const res = await fetchWithTimeout(url);
           if (!res.ok) continue;
           const data = await res.json();
           const pages = data?.query?.pages || {};
@@ -364,7 +369,7 @@
       if (existing) return existing;
       try {
         const u = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=de&tl=ka&dt=t&q=${encodeURIComponent(cleanSent)}`;
-        const r = await fetch(u);
+        const r = await fetchWithTimeout(u);
         if (!r.ok) return '';
         const d = await r.json();
         if (!Array.isArray(d?.[0])) return '';
@@ -421,7 +426,7 @@
     }
 
     async function blockGeminiModelAfterError(apiKey, model, res) {
-      if (!res || (res.status !== 429 && res.status !== 404)) return;
+      if (!res || (res.status !== 429 && res.status !== 404 && res.status !== 503)) return;
       let body = '';
       try { body = await res.text(); } catch (_) {}
       const isDaily = res.status === 429 && /PerDay|per day/i.test(body);
@@ -435,105 +440,101 @@
       } catch (_) {}
     }
 
-    async function callGeminiWithFallbackModels(prompt, signal) {
+    const GEMINI_MODELS = [
+      'gemini-helium',
+      'gemini-4-hydrogen',
+      'gemini-3.8-flash',
+      'gemini-3.5-flash-lite',
+      'gemini-3.1-flash-lite'
+    ];
+    const GEMINI_ATTEMPT_TIMEOUT_MS = 45000;
+
+    // Vocabulary lookups need little reasoning; low levels answer much faster.
+    function geminiGenerationConfig(model, withThinking = true) {
+      const config = { responseMimeType: 'application/json' };
+      if (withThinking) config.thinkingConfig = { thinkingLevel: model.includes('lite') ? 'minimal' : 'low' };
+      return config;
+    }
+
+    // One request to one model. Retries once without thinkingConfig if it is rejected.
+    async function postGemini(apiKey, model, parts, signal, stream = false) {
+      const method = stream ? 'streamGenerateContent?alt=sse' : 'generateContent';
+      const send = withThinking => fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:${method}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+        signal,
+        body: JSON.stringify({ contents: [{ parts }], generationConfig: geminiGenerationConfig(model, withThinking) })
+      });
+      const res = await send(true);
+      if (res.status !== 400) return res;
+      let body = '';
+      try { body = await res.clone().text(); } catch (_) {}
+      return /thinking/i.test(body) ? send(false) : res;
+    }
+
+    const geminiText = data => (data?.candidates?.[0]?.content?.parts || [])
+      .filter(p => !p.thought).map(p => p.text || '').join('');
+
+    // The target word's fields precede "sentences", so they can be shown before
+    // the rest of the paragraph has been generated.
+    function parseLeadingFields(text) {
+      const cut = text.search(/,\s*"sentences"\s*:/);
+      if (cut < 0) return null;
+      try {
+        const value = JSON.parse(`${text.slice(0, cut)}}`);
+        return value && typeof value.georgianMeaning === 'string' && value.georgianMeaning.trim() ? value : null;
+      } catch (_) { return null; }
+    }
+
+    async function readGeminiAnswer(res, onEarly) {
+      // Only the streaming endpoint answers with server-sent events.
+      const isStream = /event-stream/i.test(res.headers?.get('content-type') || '');
+      if (!isStream || typeof res.body?.getReader !== 'function') return geminiText(await res.json());
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '', text = '', early = false;
+      const consume = line => {
+        if (!line.startsWith('data:')) return;
+        try { text += geminiText(JSON.parse(line.slice(5))); } catch (_) {}
+      };
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop();
+        lines.forEach(consume);
+        if (!early) {
+          const lead = parseLeadingFields(text);
+          if (lead) { early = true; onEarly(lead); }
+        }
+      }
+      consume(buffer + decoder.decode());
+      return text;
+    }
+
+    async function callGeminiWithFallbackModels(prompt, signal, onEarly) {
       const geminiKeys = getConfiguredGeminiKeys();
       if (geminiKeys.length === 0) throw new Error('No Gemini API key');
 
       let lastError = null;
-      const models = [
-        'gemini-helium',
-        'gemini-4-hydrogen',
-        'gemini-3.8-flash',
-        'gemini-3.5-flash-lite',
-        'gemini-3.1-flash-lite'
-      ];
-      const preferredModelOrder = models.map(name => name.toLowerCase());
-      const modelRank = name => {
-        const index = preferredModelOrder.indexOf(String(name || '').toLowerCase());
-        return index === -1 ? 0 : preferredModelOrder.length - index;
-      };
+      const startKey = activeKeyRoundRobin;
+      activeKeyRoundRobin = (activeKeyRoundRobin + 1) % geminiKeys.length;
 
       for (let kOffset = 0; kOffset < geminiKeys.length; kOffset++) {
-        const apiKey = geminiKeys[(activeKeyRoundRobin + kOffset) % geminiKeys.length];
-        const candidateModels = [...models];
-        const keyFingerprint = apiKey.slice(-8);
-
-        let cachedModels = null;
-        try {
-          const rawM = localStorage.getItem(KEYS.GEMINI_MODELS_CACHE);
-          const parsedM = rawM ? JSON.parse(rawM) : {};
-          if (parsedM[keyFingerprint] && (Date.now() - parsedM[keyFingerprint].ts) < 24 * 60 * 60 * 1000) {
-            cachedModels = parsedM[keyFingerprint].list;
-          }
-        } catch (_) {}
-
-        if (Array.isArray(cachedModels) && cachedModels.length > 0) {
-          cachedModels
-            .filter(n => typeof n === 'string' && modelRank(n) > 0)
-            .sort((a, b) => modelRank(b) - modelRank(a))
-            .forEach(n => { if (!candidateModels.includes(n)) candidateModels.push(n); });
-        } else {
+        const apiKey = geminiKeys[(startKey + kOffset) % geminiKeys.length];
+        for (const model of pickAvailableGeminiModels(apiKey, GEMINI_MODELS)) {
+          if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+          const attempt = new AbortController();
+          const cancel = () => attempt.abort();
+          signal.addEventListener('abort', cancel);
+          const timer = setTimeout(cancel, GEMINI_ATTEMPT_TIMEOUT_MS);
+          let shown = false;
           try {
-            const listRes = await fetch('https://generativelanguage.googleapis.com/v1beta/models', {
-              headers: { 'x-goog-api-key': apiKey },
-              signal
-            });
-            if (listRes.ok) {
-              const listJson = await listRes.json();
-              const supported = (listJson?.models || [])
-                .filter(m => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
-                .map(m => String(m.name || '').replace(/^models\//, ''))
-                .filter(name => modelRank(name) > 0);
-              if (supported.length > 0) {
-                supported.sort((a, b) => modelRank(b) - modelRank(a));
-                const orderedCandidates = [...supported, ...candidateModels];
-                candidateModels.splice(0, candidateModels.length, ...new Set(orderedCandidates));
-                try {
-                  const rawM = localStorage.getItem(KEYS.GEMINI_MODELS_CACHE);
-                  const parsedM = rawM ? JSON.parse(rawM) : {};
-                  parsedM[keyFingerprint] = { ts: Date.now(), list: supported };
-                  localStorage.setItem(KEYS.GEMINI_MODELS_CACHE, JSON.stringify(parsedM));
-                } catch (_) {}
-              }
-            }
-          } catch (_) {}
-        }
-
-        const tryModels = pickAvailableGeminiModels(apiKey, candidateModels);
-        for (let mIdx = 0; mIdx < tryModels.length; mIdx++) {
-          const model = tryModels[mIdx];
-          const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
-
-          try {
-            const genConfig = { responseMimeType: 'application/json' };
-            if (/^(gemini-helium|gemini-4-hydrogen)$/i.test(model)) {
-              // Helium and Hydrogen use thinkingLevel; neither should receive thinkingBudget.
-              genConfig.thinkingConfig = { thinkingLevel: 'MEDIUM' };
-            } else {
-              genConfig.temperature = 0.2;
-              if (model.includes('gemini-3') || model.includes('2.5')) {
-                genConfig.thinkingConfig = { thinkingBudget: 0 };
-              }
-            }
-
-            const res = await fetch(url, {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'x-goog-api-key': apiKey
-              },
-              signal,
-              body: JSON.stringify({
-                contents: [{ parts: [{ text: prompt }] }],
-                generationConfig: genConfig
-              })
-            });
-
+            const res = await postGemini(apiKey, model, [{ text: prompt }], attempt.signal, Boolean(onEarly));
             if (res.ok) {
-              activeKeyRoundRobin = (activeKeyRoundRobin + kOffset + 1) % Math.max(1, geminiKeys.length);
-              const data = await res.json();
-              const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
-              const parsedObj = JSON.parse(rawText);
+              const rawText = await readGeminiAnswer(res, lead => { shown = true; onEarly?.(lead); });
+              const parsedObj = JSON.parse(rawText || '{}');
               parsedObj._engine = 'gemini';
               recordAiUsage('gemini', false);
               return parsedObj;
@@ -550,13 +551,15 @@
               lastError = new Error(errDetail);
               lastError.status = res.status;
             }
-
-            if (res.status === 429 || res.status === 404 || res.status === 400 || res.status === 403) {
-              continue;
-            }
+            // A rejected key fails on every model, so go to the next key.
+            if (res.status === 401 || res.status === 403 || (res.status === 400 && /API key/i.test(errDetail))) break;
           } catch (err) {
-            if (err.name === 'AbortError') throw err;
-            if (!lastError) lastError = err;
+            if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+            if (shown) throw err;   // the answer is already on screen; do not pay twice
+            if (!lastError) lastError = err.name === 'AbortError' ? new Error('Gemini: პასუხი დაგვიანდა') : err;
+          } finally {
+            clearTimeout(timer);
+            signal.removeEventListener('abort', cancel);
           }
         }
       }
@@ -611,52 +614,60 @@
       }
     }
 
-    async function fetchFreeFallbackTranslation(word, cleanSent, isPhrase = false, reasonNote = '') {
+    async function fetchFreeFallbackTranslation(word, cleanSent, isPhrase = false, reasonNote = '', tokenIdx) {
       const scopeAtStart = localScope;
+      const memoryKey = `${localScope}|${getAnalysisCacheKey(word, cleanSent, tokenIdx)}|${isPhrase}`;
+      if (freeFallbackMemory.has(memoryKey)) {
+        return { ...freeFallbackMemory.get(memoryKey), fallbackReason: reasonNote || '' };
+      }
       try {
+        const unit = getLexicalUnit(word, cleanSent, isPhrase, tokenIdx);
+        const lookupTerm = unit && unit.confidence === 'high' && !isPhrase ? unit.lemma : word;
+        const settle = (promise, fallback) => promise.then(v => v, () => fallback);
+        const translateTerm = async () => {
+          const res = await fetchWithTimeout(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=de&tl=ka&dt=t&q=${encodeURIComponent(lookupTerm)}`);
+          if (!res.ok) return '';
+          const data = await res.json();
+          return Array.isArray(data?.[0]) ? data[0].map(p => p?.[0] || '').join('').trim() : '';
+        };
         const knownSentKa = getBestSavedSentenceTranslation(cleanSent);
-        const [wordRes, sentKa, syns, wikiData] = await Promise.all([
-          fetch(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=de&tl=ka&dt=t&q=${encodeURIComponent(word)}`),
+        const [wordKa, sentKa, syns, wikiData] = await Promise.all([
+          settle(translateTerm(), ''),
           knownSentKa ? Promise.resolve(knownSentKa) : translateSentenceQuickly(cleanSent),
-          isPhrase ? Promise.resolve([]) : fetchGermanSynonymsFree(word),
-          isPhrase ? Promise.resolve(null) : fetchWiktionaryGrammar(word)
+          isPhrase ? Promise.resolve([]) : fetchGermanSynonymsFree(lookupTerm),
+          isPhrase ? Promise.resolve(null) : settle(fetchWiktionaryGrammar(lookupTerm), null)
         ]);
-        let wordKa = '';
-        if (wordRes.ok) {
-          const wd = await wordRes.json();
-          if (Array.isArray(wd?.[0])) {
-            wordKa = wd[0].map(p => p?.[0] || '').join('').trim();
-          }
-        }
-        const sentenceTokens = tokenizeGermanSentence(cleanSent);
         const localBase = isPhrase
-          ? { baseForm: word, article: '', partOfSpeech: 'მონიშნული ფრაზა', rektion: '', grammarNote: '', companionSurface: [] }
-          : analyzeLocally(word, cleanSent, sentenceTokens);
+          ? { baseForm: (unit?.confidence === 'high' && unit.baseForm) || word, article: '', partOfSpeech: 'მონიშნული ფრაზა', rektion: unit?.rektion || '', grammarNote: '', companionSurface: [] }
+          : analyzeLocally(word, cleanSent, tokenizeGermanSentence(cleanSent), tokenIdx);
 
-        const resolvedBase = wikiData?.baseForm || localBase.baseForm || word;
-        const resolvedArticle = wikiData?.article || localBase.article || '';
-        const resolvedPos = wikiData?.partOfSpeech || localBase.partOfSpeech || '';
+        // A certain local lemma wins over a dictionary lookup of the bare form.
+        const useWiki = wikiData && !(unit && unit.confidence === 'high');
+        const resolvedBase = (useWiki && wikiData.baseForm) || localBase.baseForm || word;
         const combinedNote = [
           reasonNote ? `[${reasonNote}]` : '',
-          wikiData?.grammarNote || '',
+          (useWiki && wikiData.grammarNote) || '',
           localBase.grammarNote || ''
         ].filter(Boolean).join(' ');
 
         if (localScope !== scopeAtStart) return null;
-        return {
+        const meaning = wordKa || (isPlaceholder(localBase.georgianMeaning) ? '' : localBase.georgianMeaning);
+        const result = {
           word,
           baseForm: resolvedBase,
-          article: resolvedArticle,
-          partOfSpeech: resolvedPos,
+          article: (useWiki && wikiData.article) || localBase.article || '',
+          partOfSpeech: (useWiki && wikiData.partOfSpeech) || localBase.partOfSpeech || '',
           rektion: localBase.rektion || '',
-          georgianMeaning: wordKa || localBase.georgianMeaning || '—',
+          georgianMeaning: meaning || '—',
           sentenceTranslation: sentKa || localBase.sentenceTranslation || '—',
           grammarNote: combinedNote,
           synonyms: syns,
           companionSurface: localBase.companionSurface || [],
           fallbackReason: reasonNote || '',
-          source: wikiData ? 'wiktionary-free' : 'free-translate'
+          source: useWiki ? 'wiktionary-free' : 'free-translate'
         };
+        if (meaning) freeFallbackMemory.set(memoryKey, result);
+        return result;
       } catch (_) {
         return null;
       }
@@ -706,80 +717,49 @@
       };
     }
 
-    async function fetchGeminiAnalysis(word, sentence, isPhrase = false, paragraphText = '', skipShared = false) {
-      const scopeAtStart = localScope;
-      const geminiKeys = getConfiguredGeminiKeys();
-      const cleanSent = cleanSentenceKey(sentence);
-      const cacheKey = `${normalizeGerman(word)}::${cleanSent}`;
+    function lookupSharedWithTimeout(word, cleanSent, isPhrase, ms = 1500) {
+      return Promise.race([
+        window.lookupSharedLexicon(word, cleanSent, isPhrase),
+        new Promise(resolve => setTimeout(() => resolve(null), ms))
+      ]);
+    }
 
-      const existingSentKa = getBestSavedSentenceTranslation(cleanSent);
-
-      const localCached = lookupLocalCache(word, cleanSent);
-      if (localCached) {
-        if (existingSentKa) localCached.sentenceTranslation = existingSentKa;
-        return localCached;
-      }
-
-      if (!skipShared && typeof window.lookupSharedLexicon === 'function') {
-        try {
-          const sharedHit = await window.lookupSharedLexicon(word, cleanSent, isPhrase);
-          if (localScope !== scopeAtStart) return null;
-          if (sharedHit && sharedHit.source !== 'groq') {
-            if (existingSentKa) sharedHit.sentenceTranslation = existingSentKa;
-            else if (sharedHit.sentenceTranslation) {
-              state.aiCache[`__sent__::${cleanSent}`] = sharedHit.sentenceTranslation;
-            }
-            state.aiCache[cacheKey] = sharedHit;
-            saveState();
-            return sharedHit;
-          }
-        } catch (_) {}
-      }
-
-      if (activeFetchController) {
-        try { activeFetchController.abort(); } catch (_) {}
-      }
-      activeFetchController = new AbortController();
-      const signal = activeFetchController.signal;
-
-      if (geminiKeys.length === 0) {
-        const freeHit = await fetchFreeFallbackTranslation(word, cleanSent, isPhrase, 'Gemini გასაღები არ წერია');
-        if (localScope !== scopeAtStart) return null;
-        return freeHit;
-      }
-
-      const trimmedParagraph = cleanSentenceKey(paragraphText || cleanSent).slice(0, 1200);
-      const sentInstruction = 'natural, idiomatic Georgian translation of the full German sentence';
-
-      const prompt = isPhrase
-        ? `Analyze the German phrase "${word}" in: "${cleanSent}".
-Return ONLY valid JSON:
-{
-  "baseForm": "dictionary base form of phrase",
-  "article": "",
-  "partOfSpeech": "ფრაზა / გამოთქმა",
-  "rektion": "case/preposition if any, else empty",
-  "georgianMeaning": "Georgian meaning in context",
-  "sentenceTranslation": "${sentInstruction}",
+    function buildAnalysisPrompt({ word, cleanSent, isPhrase, paragraph, unit, fullParagraph }) {
+      const hint = unit && unit.confidence === 'high'
+        ? `\nLocal grammar analysis: the target belongs to the lexical unit "${unit.baseForm}"${unit.rektion ? ` (${unit.rektion})` : ''}. Analyze that unit.`
+        : '';
+      const rules = `Rules:
+- Analyze the complete lexical unit the target belongs to: separable verb, reflexive verb, verb with a fixed adjective/adverb/noun (e.g. "leichtfallen", "Rad fahren"), or idiom. Never reduce it to only one of its parts.
+- baseForm is the dictionary form (infinitive for verbs, "·" after a separable prefix, article for nouns). Keep multi-word expressions whole (e.g. "eng verbunden sein").
+- rektion gives the preposition and case the unit requires, else empty.
+- georgianMeaning is the meaning of that unit in this sentence.`;
+      const fields = `  "baseForm": "dictionary base form",
+  "article": "der, die, das, or empty",
+  "partOfSpeech": "${isPhrase ? 'ფრაზა / გამოთქმა' : 'part of speech in Georgian (e.g. არსებითი სახელი, ზმნა, ზედსართავი სახელი)'}",
+  "rektion": "e.g. 'warten auf + Akkusativ', else empty",
+  "georgianMeaning": "Georgian meaning in this context",
+  "sentenceTranslation": "natural, idiomatic Georgian translation of the full German sentence",
   "grammarNote": "short grammar note in Georgian",
-  "synonyms": ["1-3 German synonyms or equivalent expressions"],
-  "companionSurface": []
-}`
-        : `Analyze "${word}" in this German sentence AND pre-translate all sentences and content words across the whole paragraph in ONE response so subsequent clicks need 0 API calls.
-Target word: "${word}"
-Target sentence: "${cleanSent}"
-Paragraph context: "${trimmedParagraph}"
+  "synonyms": ["1-3 German synonyms in base form"],
+  "companionSurface": ["other words of the same unit as written in the sentence, else []"]`;
+
+      if (!fullParagraph) {
+        return `Analyze the German ${isPhrase ? 'phrase' : 'word'} "${word}" in this sentence: "${cleanSent}"${hint}
+${rules}
 Return ONLY valid JSON (all explanations in natural Georgian):
 {
-  "baseForm": "dictionary base form (e.g. 'das Haus', 'ein·kaufen')",
-  "article": "der, die, das, or empty",
-  "partOfSpeech": "part of speech in Georgian (e.g. არსებითი სახელი, ზმნა, ზედსართავი სახელი)",
-  "rektion": "government if any (e.g. 'warten auf + Akkusativ'), else empty",
-  "georgianMeaning": "Georgian meaning in this context",
-  "sentenceTranslation": "${sentInstruction}",
-  "grammarNote": "short grammar note in Georgian",
-  "synonyms": ["2-3 German synonyms in base form"],
-  "companionSurface": ["companion words in target sentence if separable/preposition, else []"],
+${fields}
+}`;
+      }
+
+      return `Analyze "${word}" in this German sentence AND pre-translate all sentences and content words of the paragraph in ONE response.
+Target word: "${word}"
+Target sentence: "${cleanSent}"
+Paragraph context: "${paragraph}"${hint}
+${rules}
+Return ONLY valid JSON (all explanations in natural Georgian), with the fields in exactly this order:
+{
+${fields},
   "sentences": [
     {"de": "exact German sentence from paragraph", "ka": "Georgian translation"}
   ],
@@ -787,30 +767,114 @@ Return ONLY valid JSON (all explanations in natural Georgian):
     {"surface": "word in paragraph", "sentence": "exact German sentence containing this word", "baseForm": "base form", "article": "", "partOfSpeech": "POS in Georgian", "rektion": "", "georgianMeaning": "Georgian meaning", "synonyms": ["1-2 German synonyms"], "grammarNote": "short note"}
   ]
 }`;
+    }
 
-      let parsed;
+    function putAiCache(key, value) {
+      const keys = Object.keys(state.aiCache);
+      if (keys.length >= 1600 && !(key in state.aiCache)) delete state.aiCache[keys[0]];
+      state.aiCache[key] = value;
+    }
+
+    // Returns the analysis of a word or phrase. Identical concurrent calls share one request.
+    async function fetchGeminiAnalysis(word, sentence, isPhrase = false, paragraphText = '', skipShared = false, { tokenIdx } = {}) {
+      const cleanSent = cleanSentenceKey(sentence);
+      const context = { word, cleanSent, isPhrase, paragraphText, skipShared, tokenIdx,
+        cacheKey: getAnalysisCacheKey(word, cleanSent, tokenIdx) };
+
+      if (!skipShared) {
+        const localCached = lookupLocalCache(word, cleanSent, { isPhrase, tokenIdx });
+        if (localCached) return localCached;
+      }
+
+      const flightKey = `${localScope}|${context.cacheKey}|${isPhrase}`;
+      let pending = inFlightAnalyses.get(flightKey);
+      if (!pending) {
+        pending = requestAnalysis(context).finally(() => {
+          if (inFlightAnalyses.get(flightKey) === pending) inFlightAnalyses.delete(flightKey);
+        });
+        inFlightAnalyses.set(flightKey, pending);
+      }
+      const result = await pending;
+      return result ? { ...result } : result;
+    }
+
+    async function requestAnalysis({ word, cleanSent, isPhrase, paragraphText, skipShared, tokenIdx, cacheKey }) {
+      const scopeAtStart = localScope;
+      const unit = getLexicalUnit(word, cleanSent, isPhrase, tokenIdx);
+      const existingSentKa = getBestSavedSentenceTranslation(cleanSent);
+      const isFirstOccurrence = cacheKey === `${normalizeGerman(word)}::${cleanSent}`;
+
+      if (!skipShared && isFirstOccurrence && typeof window.lookupSharedLexicon === 'function') {
+        try {
+          const sharedHit = await lookupSharedWithTimeout(word, cleanSent, isPhrase);
+          if (localScope !== scopeAtStart) return null;
+          if (sharedHit && sharedHit.source !== 'groq' && !Morph.conflicts(unit, sharedHit.baseForm)) {
+            const hit = Morph.reconcile(sharedHit, unit, normalizeGerman(word));
+            if (existingSentKa) hit.sentenceTranslation = existingSentKa;
+            else if (hit.sentenceTranslation) putAiCache(`__sent__::${cleanSent}`, hit.sentenceTranslation);
+            putAiCache(cacheKey, hit);
+            saveState();
+            return hit;
+          }
+        } catch (_) {}
+      }
+
+      const fallback = reason => fetchFreeFallbackTranslation(word, cleanSent, isPhrase, reason, tokenIdx);
+      if (getConfiguredGeminiKeys().length === 0) {
+        const freeHit = await fallback('Gemini გასაღები არ წერია');
+        return localScope === scopeAtStart ? freeHit : null;
+      }
+
+      const paragraph = cleanSentenceKey(paragraphText || cleanSent).slice(0, 1200);
+      // While a paragraph is being pre-translated, further clicks ask for one word only.
+      const fullParagraph = !isPhrase && !paragraphsInFlight.has(paragraph);
+      if (fullParagraph) paragraphsInFlight.add(paragraph);
+      const prompt = buildAnalysisPrompt({ word, cleanSent, isPhrase, paragraph, unit, fullParagraph });
+      const controller = new AbortController();
+      activeAnalysisControllers.add(controller);
+
+      const request = { word, cleanSent, isPhrase, skipShared, cacheKey, unit, existingSentKa, scopeAtStart };
+      let answerEarly;
+      const early = new Promise(resolve => { answerEarly = resolve; });
+
+      const complete = (async () => {
+        try {
+          const raw = await callGeminiWithFallbackModels(prompt, controller.signal, fullParagraph
+            ? lead => {
+                if (localScope !== scopeAtStart) return;
+                try {
+                  const result = storeTargetResult(validateGeminiResponse(lead), request);
+                  saveState();
+                  answerEarly(result);
+                } catch (_) {}
+              }
+            : undefined);
+          if (localScope !== scopeAtStart) return null;
+          return storeFullResult(validateGeminiResponse(raw), request);
+        } finally {
+          if (fullParagraph) paragraphsInFlight.delete(paragraph);
+          activeAnalysisControllers.delete(controller);
+        }
+      })();
+
       try {
-        const rawParsed = await callGeminiWithFallbackModels(prompt, signal);
-        if (localScope !== scopeAtStart) return null;
-        parsed = validateGeminiResponse(rawParsed);
+        return await Promise.race([early, complete]);
       } catch (err) {
         if (err.name === 'AbortError') throw err;
-        const rawMsg = err?.message || 'შეცდომა';
-        const shortReason = (err?.status === 429)
-          ? 'Gemini ლიმიტი ამოიწურა (429)'
-          : rawMsg.slice(0, 65);
-        const freeHit = await fetchFreeFallbackTranslation(word, cleanSent, isPhrase, shortReason);
+        const shortReason = err?.status === 429 ? 'Gemini ლიმიტი ამოიწურა (429)' : String(err?.message || 'შეცდომა').slice(0, 65);
+        const freeHit = await fallback(shortReason);
         if (localScope !== scopeAtStart) return null;
-        if (freeHit) {
-          return freeHit;
-        }
+        if (freeHit) return freeHit;
         throw err;
       }
+    }
+
+    function storeTargetResult(parsed, { word, cleanSent, isPhrase, skipShared, cacheKey, unit, existingSentKa }) {
       const finalSentenceKa = (existingSentKa && !skipShared)
         ? existingSentKa
         : (parsed.sentenceTranslation.trim() || existingSentKa);
 
-      const result = {
+      const result = Morph.reconcile({
         word,
         baseForm: parsed.baseForm || word,
         article: parsed.article || '',
@@ -822,17 +886,11 @@ Return ONLY valid JSON (all explanations in natural Georgian):
         synonyms: Array.isArray(parsed.synonyms) ? parsed.synonyms.filter(Boolean).slice(0, 4) : [],
         companionSurface: Array.isArray(parsed.companionSurface) ? parsed.companionSurface : [],
         source: 'gemini'
-      };
+      }, unit, normalizeGerman(word));
 
-      const putCache = (k, val) => {
-        const cacheKeys = Object.keys(state.aiCache);
-        if (cacheKeys.length >= 1600) delete state.aiCache[cacheKeys[0]];
-        state.aiCache[k] = val;
-      };
-
-      putCache(cacheKey, result);
+      putAiCache(cacheKey, result);
       if (finalSentenceKa) {
-        putCache(`__sent__::${cleanSent}`, finalSentenceKa);
+        putAiCache(`__sent__::${cleanSent}`, finalSentenceKa);
         let updatedSavedInSentence = false;
         Object.values(state.savedWords).forEach(w => {
           if (w && cleanSentenceKey(w.sentence) === cleanSent && w.sentenceTranslation !== finalSentenceKa) {
@@ -843,6 +901,13 @@ Return ONLY valid JSON (all explanations in natural Georgian):
         });
         if (updatedSavedInSentence) renderDrawerWordList();
       }
+      return result;
+    }
+
+    function storeFullResult(parsed, request) {
+      const { cleanSent, isPhrase } = request;
+      const result = storeTargetResult(parsed, request);
+      const finalSentenceKa = result.sentenceTranslation;
 
       const sentMap = { [cleanSent]: finalSentenceKa };
       if (Array.isArray(parsed.sentences)) {
@@ -851,7 +916,7 @@ Return ONLY valid JSON (all explanations in natural Georgian):
             const cDe = cleanSentenceKey(s.de);
             if (!state.aiCache[`__sent__::${cDe}`]) {
               sentMap[cDe] = s.ka.trim();
-              putCache(`__sent__::${cDe}`, s.ka.trim());
+              putAiCache(`__sent__::${cDe}`, s.ka.trim());
             } else {
               sentMap[cDe] = state.aiCache[`__sent__::${cDe}`];
             }
@@ -881,7 +946,8 @@ Return ONLY valid JSON (all explanations in natural Georgian):
           const normSurf = normalizeGerman(pw.surface);
           const pwKey = `${normSurf}::${hostSentence}`;
           const matchedSentKa = findSentenceKa(hostSentence);
-          const entry = {
+          const hostUnit = getLexicalUnit(pw.surface, hostSentence);
+          const entry = Morph.reconcile({
             word: pw.surface,
             baseForm: pw.baseForm || pw.surface,
             article: pw.article || '',
@@ -893,9 +959,11 @@ Return ONLY valid JSON (all explanations in natural Georgian):
             synonyms: Array.isArray(pw.synonyms) ? pw.synonyms.filter(Boolean).slice(0, 4) : [],
             companionSurface: [],
             source: 'gemini-paragraph'
-          };
-          putCache(pwKey, entry);
-          putCache(`${normSurf}::__para__`, { ...entry, sentenceTranslation: '' });
+          }, hostUnit, normSurf);
+          // Never replace a focused analysis with the shorter paragraph one.
+          if (state.aiCache[pwKey]?.source === 'gemini') return;
+          putAiCache(pwKey, entry);
+          if (isNounEntry(entry)) putAiCache(`${normSurf}::__para__`, { ...entry, sentenceTranslation: '' });
           newlyCachedEntries.push({ ...entry, _hostSentence: hostSentence });
         });
       }
@@ -903,7 +971,9 @@ Return ONLY valid JSON (all explanations in natural Georgian):
       saveState();
 
       if (typeof window.saveToSharedLexicon === 'function') {
-        window.saveToSharedLexicon(newlyCachedEntries, cleanSent, isPhrase).catch(() => {});
+        const shareable = request.cacheKey === `${normalizeGerman(request.word)}::${cleanSent}`
+          ? newlyCachedEntries : newlyCachedEntries.slice(1);
+        window.saveToSharedLexicon(shareable, cleanSent, isPhrase).catch(() => {});
       }
 
       return result;

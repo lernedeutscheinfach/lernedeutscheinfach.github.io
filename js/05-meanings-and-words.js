@@ -199,6 +199,7 @@
           return (
             (w.word || '').toLowerCase().includes(query) ||
             (w.baseForm || '').toLowerCase().includes(query) ||
+            (w.baseForm || '').replace(/·/g, '').toLowerCase().includes(query) ||
             (w.georgianMeaning || '').toLowerCase().includes(query)
           );
         })
@@ -314,6 +315,12 @@
       }
 
       const targets = new Set([normalizeGerman(card.word)]);
+      // A phrase whose words are not adjacent in the sentence is marked word by word.
+      if (card.isPhrase) {
+        tokenizeGermanSentence(card.word || '').forEach(t => {
+          if (t.type === 'word') targets.add(normalizeGerman(t.text));
+        });
+      }
       if (Array.isArray(card.companionSurface)) {
         card.companionSurface.forEach(c => {
           const n = normalizeGerman(c);

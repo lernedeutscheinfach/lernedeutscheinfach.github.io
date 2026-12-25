@@ -139,6 +139,10 @@
             : '🌐 Google Translate';
           srcBadge.className = 'px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-200';
           srcBadge.classList.remove('hidden');
+        } else if (src === 'saved') {
+          srcBadge.textContent = '💾 შენახული';
+          srcBadge.className = 'px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-100 text-emerald-800';
+          srcBadge.classList.remove('hidden');
         } else if (src === 'builtin') {
           srcBadge.textContent = '📘 ლექსიკონი';
           srcBadge.className = 'px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-100 text-emerald-800';
@@ -198,6 +202,17 @@
       });
     }
 
+    // A complete saved entry for exactly this occurrence needs no new request.
+    function getReusableSavedEntry(occId, word, sentence, isPhrase, tokenIdx) {
+      const saved = state.savedWords[occId];
+      if (!saved || !saved.baseForm || isPlaceholder(saved.georgianMeaning) || isPlaceholder(saved.sentenceTranslation)) return null;
+      if (normalizeGerman(saved.word) !== normalizeGerman(word)) return null;
+      if (cleanSentenceKey(saved.sentence) !== cleanSentenceKey(sentence)) return null;
+      const unit = getLexicalUnit(word, cleanSentenceKey(sentence), isPhrase, tokenIdx);
+      if (Morph.conflicts(unit, saved.baseForm)) return null;
+      return { ...saved, source: 'saved' };
+    }
+
     async function openWordAnalysis(tokenEl, forceAiRefresh = false) {
       const active = getActiveText();
       if (!active) return;
@@ -225,7 +240,8 @@
       };
 
       const sentenceTokens = tokenizeGermanSentence(sentence);
-      const localAnalysis = analyzeLocally(word, sentence, sentenceTokens);
+      const savedAnalysis = forceAiRefresh ? null : getReusableSavedEntry(occId, word, sentence, false, tIdx);
+      const localAnalysis = savedAnalysis || analyzeLocally(word, sentence, sentenceTokens, tIdx);
       state.currentAnalysis = localAnalysis;
 
       const savedEntry = state.savedWords[occId];
@@ -233,22 +249,22 @@
       highlightCompanionTokens(sIdx, tIdx, localAnalysis.companionSurface);
       positionPopoverNearRect(tokenEl.getBoundingClientRect());
 
+      if (savedAnalysis) {
+        document.getElementById('popLoadingState').classList.add('hidden');
+        return;
+      }
+
       const paraEl = tokenEl.closest('.reading-paragraph');
       const paragraphText = paraEl ? paraEl.textContent.trim() : sentence;
       const cleanSent = cleanSentenceKey(sentence);
-      const cacheKey = `${normalizeGerman(word)}::${cleanSent}`;
 
-      if (forceAiRefresh) {
-        delete state.aiCache[cacheKey];
-        delete state.aiCache[`${normalizeGerman(word)}::__para__`];
-        delete state.aiCache[`__sent__::${cleanSent}`];
-      }
-      if (forceAiRefresh || !lookupLocalCache(word, cleanSent)) {
+      // A forced refresh keeps the old cache entry until a new answer replaces it.
+      if (forceAiRefresh || !lookupLocalCache(word, cleanSent, { tokenIdx: tIdx })) {
         document.getElementById('popLoadingState').classList.remove('hidden');
       }
 
       try {
-        const aiAnalysis = await fetchGeminiAnalysis(word, cleanSent, false, paragraphText, forceAiRefresh);
+        const aiAnalysis = await fetchGeminiAnalysis(word, cleanSent, false, paragraphText, forceAiRefresh, { tokenIdx: tIdx });
         if (aiAnalysis) {
           if (!aiAnalysis.sentenceTranslation) {
             aiAnalysis.sentenceTranslation = await translateSentenceQuickly(cleanSent);
@@ -314,12 +330,15 @@
       };
 
       const sentTranslation = BUILTIN_SENTENCES[sentence.trim()] || 'წინადადების დეტალური თარგმანისთვის დააკავშირეთ Gemini AI.';
+      // Only a certain dictionary form is shown; otherwise the selection stays as written.
+      const found = Morph.analyzePhrase(phraseText, sentence);
+      const unit = found?.confidence === 'high' ? found : null;
       const localPhraseAnalysis = {
         word: phraseText,
-        baseForm: phraseText,
+        baseForm: unit?.baseForm || phraseText,
         article: '',
         partOfSpeech: 'მონიშნული ფრაზა',
-        rektion: '',
+        rektion: unit?.rektion || '',
         georgianMeaning: getConfiguredGeminiKeys().length > 0 ? 'მუშავდება AI-ით...' : 'დააჭირეთ „✎ შეცვლა“-ს ან ჩართეთ AI',
         sentenceTranslation: sentTranslation,
         grammarNote: 'მონიშნული რამდენიმე სიტყვა / გამოთქმა. შეგიძლიათ მოუსმინოთ (🔊) ან შეინახოთ ლექსიკონში.',
@@ -327,10 +346,15 @@
         source: 'phrase'
       };
 
-      state.currentAnalysis = localPhraseAnalysis;
+      const savedAnalysis = forceAiRefresh ? null : getReusableSavedEntry(occId, phraseText, sentence, true);
+      state.currentAnalysis = savedAnalysis || localPhraseAnalysis;
       const savedEntry = state.savedWords[occId];
-      renderPopoverContent(localPhraseAnalysis, savedEntry);
+      renderPopoverContent(state.currentAnalysis, savedEntry);
       positionPopoverNearRect(rangeRect);
+      if (savedAnalysis) {
+        document.getElementById('popLoadingState').classList.add('hidden');
+        return;
+      }
 
       if (getConfiguredGeminiKeys().length > 0) {
         document.getElementById('popLoadingState').classList.remove('hidden');
@@ -371,7 +395,14 @@
       const allTokens = Array.from(canvas.querySelectorAll('.word-token'));
       const intersected = allTokens.filter(tok => {
         try {
-          return range.intersectsNode(tok);
+          if (!range.intersectsNode(tok)) return false;
+          // Ignore neighbours the selection only touches at their edge.
+          const tokRange = document.createRange();
+          // Boundaries inside the text node, so touching an edge compares as equal.
+          tokRange.setStart(tok.firstChild, 0);
+          tokRange.setEnd(tok.firstChild, tok.firstChild.textContent.length);
+          return range.compareBoundaryPoints(Range.START_TO_END, tokRange) > 0
+            && range.compareBoundaryPoints(Range.END_TO_START, tokRange) < 0;
         } catch (e) {
           return false;
         }
@@ -470,7 +501,7 @@
         document.getElementById('popLoadingState').classList.remove('hidden');
       }
       try {
-        const aiAnalysis = await fetchGeminiAnalysis(subword, sentence, false, sentence, false);
+        const aiAnalysis = await fetchGeminiAnalysis(subword, sentence, false, sentence, false, { tokenIdx: -1 });
         if (aiAnalysis && state.activeSelection && state.activeSelection.occId === occId) {
           state.currentAnalysis = aiAnalysis;
           renderPopoverContent(aiAnalysis, state.savedWords[occId]);
@@ -509,11 +540,22 @@
         openApiModal();
         return;
       }
-      if (state.activeSelection.isPhrase) {
-        const cleanSent = cleanSentenceKey(state.activeSelection.sentence);
-        const cacheKey = `${normalizeGerman(state.activeSelection.word)}::${cleanSent}`;
-        delete state.aiCache[cacheKey];
-        delete state.aiCache[`__sent__::${cleanSent}`];
+      const selection = state.activeSelection;
+      const hasTokenRange = Number.isInteger(selection.startTokenIdx) && selection.startTokenIdx >= 0;
+      if (selection.isPhrase && !hasTokenRange) {
+        // Part of a word or a manually added phrase: there are no tokens to reopen.
+        document.getElementById('popLoadingState').classList.remove('hidden');
+        try {
+          const aiAnalysis = await fetchGeminiAnalysis(selection.word, selection.sentence,
+            !selection.occId.startsWith('sub::'), selection.sentence, true, { tokenIdx: -1 });
+          if (aiAnalysis && state.activeSelection === selection) {
+            state.currentAnalysis = aiAnalysis;
+            renderPopoverContent(aiAnalysis, state.savedWords[selection.occId]);
+          }
+        } catch (_) {
+          if (state.activeSelection === selection) showAnalysisUnavailable();
+        }
+      } else if (selection.isPhrase) {
         const popRect = document.getElementById('wordPopover').getBoundingClientRect();
         await openPhraseAnalysis(
           state.activeSelection.word,
@@ -556,6 +598,8 @@
       const sentEl = document.getElementById('popSentenceTranslation');
       const btn = document.getElementById('popRetranslateSentBtn');
       const prevText = sentEl ? sentEl.textContent : '';
+      // The popover may show another sentence by the time the answer arrives.
+      const isStillShown = () => cleanSentenceKey(state.activeSelection?.sentence || '') === cleanSent;
       if (sentEl) sentEl.textContent = 'ითარგმნება თავიდან...';
       if (btn) btn.disabled = true;
 
@@ -582,28 +626,19 @@ TARGET sentence to translate: "${cleanSent}"
 
 Return ONLY valid JSON: {"georgianTranslation": "..."}`;
 
-          const strongModels = ['gemini-helium', 'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
           for (let kOffset = 0; kOffset < geminiKeys.length && !newKa; kOffset++) {
             const apiKey = geminiKeys[(activeKeyRoundRobin + kOffset) % geminiKeys.length];
-            for (const model of pickAvailableGeminiModels(apiKey, strongModels)) {
+            for (const model of pickAvailableGeminiModels(apiKey, GEMINI_MODELS)) {
+              const controller = new AbortController();
+              const timer = setTimeout(() => controller.abort(), GEMINI_ATTEMPT_TIMEOUT_MS);
+              activeAnalysisControllers.add(controller);
               try {
-                const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
-                  body: JSON.stringify({
-                    contents: [{ parts: [{ text: prompt }] }],
-                    generationConfig: /^(gemini-helium|gemini-4-hydrogen)$/i.test(model)
-                      ? { responseMimeType: 'application/json', thinkingConfig: { thinkingLevel: 'MEDIUM' } }
-                      : { temperature: 0.1, responseMimeType: 'application/json' }
-                  })
-                });
+                const res = await postGemini(apiKey, model, [{ text: prompt }], controller.signal);
                 if (localScope !== scopeAtStart) return;
                 if (res.ok) {
-                  activeKeyRoundRobin = (activeKeyRoundRobin + kOffset + 1) % Math.max(1, geminiKeys.length);
                   const data = await res.json();
                   if (localScope !== scopeAtStart) return;
-                  const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
-                  const parsed = JSON.parse(rawText);
+                  const parsed = JSON.parse(geminiText(data) || '{}');
                   recordAiUsage('gemini', false);
                   if (parsed && typeof parsed.georgianTranslation === 'string' && parsed.georgianTranslation.trim()) {
                     newKa = parsed.georgianTranslation.trim();
@@ -613,14 +648,18 @@ Return ONLY valid JSON: {"georgianTranslation": "..."}`;
                   recordAiUsage('gemini', res.status === 429, `HTTP ${res.status}`);
                   await blockGeminiModelAfterError(apiKey, model, res.clone());
                 }
-              } catch (_) {}
+              } catch (_) {
+              } finally {
+                clearTimeout(timer);
+                activeAnalysisControllers.delete(controller);
+              }
             }
           }
         }
         if (localScope !== scopeAtStart) return;
         if (!newKa) {
           const u = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=de&tl=ka&dt=t&q=${encodeURIComponent(cleanSent)}`;
-          const r = await fetch(u);
+          const r = await fetchWithTimeout(u);
           if (localScope !== scopeAtStart) return;
           if (r.ok) {
             const d = await r.json();
@@ -631,7 +670,7 @@ Return ONLY valid JSON: {"georgianTranslation": "..."}`;
           }
         }
         if (!newKa) {
-          if (sentEl) sentEl.textContent = prevText;
+          if (sentEl && isStillShown()) sentEl.textContent = prevText;
           showToast('თარგმნის განახლება ვერ მოხერხდა');
           return;
         }
@@ -655,16 +694,16 @@ Return ONLY valid JSON: {"georgianTranslation": "..."}`;
           }
         });
 
-        if (state.currentAnalysis) {
-          state.currentAnalysis.sentenceTranslation = newKa;
+        if (isStillShown()) {
+          if (state.currentAnalysis) state.currentAnalysis.sentenceTranslation = newKa;
+          if (sentEl) sentEl.textContent = newKa;
         }
-        if (sentEl) sentEl.textContent = newKa;
         saveState();
         if (updatedSaved) renderDrawerWordList();
         showToast('წინადადების თარგმანი განახლდა');
       } catch (err) {
         if (localScope === scopeAtStart) {
-          if (sentEl) sentEl.textContent = prevText;
+          if (sentEl && isStillShown()) sentEl.textContent = prevText;
           showToast('წინადადების თარგმნის შეცდომა — სცადეთ ხელახლა');
         }
       } finally {

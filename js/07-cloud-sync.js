@@ -188,8 +188,10 @@
         if (remoteHistoryUpdatedAt > 0) {
           // A timestamped snapshot is authoritative, so deletions propagate too.
           if (remoteHistoryUpdatedAt > (state.hwHistoryUpdatedAt || 0)) {
+            const localById = new Map((state.hwHistory || []).map(h => [h.id, h]));
             state.hwHistory = data.hwHistory
               .filter(h => h && typeof h.id === 'string')
+              .map(h => restoreLocalDetail(h, localById))
               .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
               .slice(0, LIMITS.MAX_HW_HISTORY);
             state.hwHistoryUpdatedAt = remoteHistoryUpdatedAt;
@@ -213,6 +215,31 @@
         }
       }
       return changed;
+    }
+
+    // Firestore rejects documents over 1 MiB. Only the cloud copy of older homework
+    // records loses its word-by-word detail; this device keeps everything.
+    const CLOUD_HISTORY_MAX_BYTES = 850000;
+    function hwHistoryForCloud(history) {
+      const copy = (history || []).slice(0, LIMITS.MAX_HW_HISTORY);
+      const size = () => new TextEncoder().encode(JSON.stringify(copy)).length;
+      for (const field of ['finalWords', 'segments']) {
+        for (let i = copy.length - 1; i >= 0 && size() > CLOUD_HISTORY_MAX_BYTES; i--) {
+          if (!copy[i]?.result?.[field]) continue;
+          const { [field]: omitted, ...result } = copy[i].result;
+          copy[i] = { ...copy[i], result };
+        }
+      }
+      while (copy.length > 1 && size() > CLOUD_HISTORY_MAX_BYTES) copy.pop();
+      return copy;
+    }
+
+    function restoreLocalDetail(remote, localById) {
+      const local = localById.get(remote.id)?.result;
+      if (!local || !remote.result) return remote;
+      const result = { ...remote.result };
+      ['finalWords', 'segments'].forEach(k => { if (!result[k] && local[k]) result[k] = local[k]; });
+      return { ...remote, result };
     }
 
     async function pushToCloud(uid, { force = false, migrate = false } = {}) {
@@ -291,7 +318,7 @@
           displayName: userAtStart.displayName || '',
           activeTextId: state.activeTextId,
           activeTextUpdatedAt: state.activeTextUpdatedAt || 0,
-          hwHistory: (state.hwHistory || []).slice(0, LIMITS.MAX_HW_HISTORY),
+          hwHistory: hwHistoryForCloud(state.hwHistory),
           hwHistoryUpdatedAt: state.hwHistoryUpdatedAt || 0,
           schemaVersion: CLOUD_SCHEMA_VERSION,
           updatedAt: startedAt
