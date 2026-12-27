@@ -448,6 +448,16 @@
       'gemini-3.1-flash-lite'
     ];
     const GEMINI_ATTEMPT_TIMEOUT_MS = 45000;
+    // A clicked word should appear quickly: the fastest model goes first, and a model
+    // that has shown nothing after a few seconds gives way to the next one.
+    const LOOKUP_MODELS = [
+      'gemini-3.5-flash-lite',
+      'gemini-helium',
+      'gemini-3.8-flash',
+      'gemini-4-hydrogen',
+      'gemini-3.1-flash-lite'
+    ];
+    const LOOKUP_FIRST_ANSWER_TIMEOUT_MS = 10000;
 
     // Vocabulary lookups need little reasoning; low levels answer much faster.
     function geminiGenerationConfig(model, withThinking = true) {
@@ -523,17 +533,23 @@
 
       for (let kOffset = 0; kOffset < geminiKeys.length; kOffset++) {
         const apiKey = geminiKeys[(startKey + kOffset) % geminiKeys.length];
-        for (const model of pickAvailableGeminiModels(apiKey, GEMINI_MODELS)) {
+        for (const model of pickAvailableGeminiModels(apiKey, LOOKUP_MODELS)) {
           if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
           const attempt = new AbortController();
           const cancel = () => attempt.abort();
           signal.addEventListener('abort', cancel);
-          const timer = setTimeout(cancel, GEMINI_ATTEMPT_TIMEOUT_MS);
+          let timer = setTimeout(cancel, LOOKUP_FIRST_ANSWER_TIMEOUT_MS);
           let shown = false;
           try {
             const res = await postGemini(apiKey, model, [{ text: prompt }], attempt.signal, Boolean(onEarly));
             if (res.ok) {
-              const rawText = await readGeminiAnswer(res, lead => { shown = true; onEarly?.(lead); });
+              const rawText = await readGeminiAnswer(res, lead => {
+                shown = true;
+                // The word is on screen; give the rest of the paragraph more time.
+                clearTimeout(timer);
+                timer = setTimeout(cancel, GEMINI_ATTEMPT_TIMEOUT_MS);
+                onEarly?.(lead);
+              });
               const parsedObj = JSON.parse(rawText || '{}');
               parsedObj._engine = 'gemini';
               recordAiUsage('gemini', false);
@@ -717,7 +733,7 @@
       };
     }
 
-    function lookupSharedWithTimeout(word, cleanSent, isPhrase, ms = 1500) {
+    function lookupSharedWithTimeout(word, cleanSent, isPhrase, ms = 700) {
       return Promise.race([
         window.lookupSharedLexicon(word, cleanSent, isPhrase),
         new Promise(resolve => setTimeout(() => resolve(null), ms))
