@@ -90,7 +90,52 @@
       }
     }
 
+    function closeSentenceEdit() {
+      document.getElementById('popSentenceEditRow').classList.add('hidden');
+      document.getElementById('popSentenceTranslation').classList.remove('hidden');
+    }
+
+    function startSentenceEdit() {
+      if (!state.activeSelection) return;
+      const row = document.getElementById('popSentenceEditRow');
+      const input = document.getElementById('popSentenceInput');
+      const shown = document.getElementById('popSentenceTranslation');
+      const text = shown.textContent.trim();
+      row.dataset.sentence = cleanSentenceKey(state.activeSelection.sentence);
+      input.value = isPlaceholder(text) || text.startsWith('წინადადების დეტალური') ? '' : text;
+      shown.classList.add('hidden');
+      row.classList.remove('hidden');
+      input.focus();
+    }
+
+    function saveSentenceEdit() {
+      const sentence = document.getElementById('popSentenceEditRow').dataset.sentence;
+      const value = document.getElementById('popSentenceInput').value.trim();
+      if (!sentence || !value) return closeSentenceEdit();
+
+      putAiCache(`__sentedit__::${sentence}`, value);
+      putAiCache(`__sent__::${sentence}`, value);
+      Object.values(state.savedWords).forEach(w => {
+        if (w && cleanSentenceKey(w.sentence) === sentence) {
+          w.sentenceTranslation = value;
+          w.updatedAt = Date.now();
+        }
+      });
+      if (cleanSentenceKey(state.activeSelection?.sentence || '') === sentence) {
+        if (state.currentAnalysis) state.currentAnalysis.sentenceTranslation = value;
+        document.getElementById('popSentenceTranslation').textContent = value;
+      }
+      closeSentenceEdit();
+      saveState();
+      renderDrawerWordList();
+      showToast('წინადადების თარგმანი განახლდა');
+    }
+
     function renderPopoverContent(analysis, savedEntry) {
+      // An answer arriving for the same sentence must not close an open editor.
+      if (document.getElementById('popSentenceEditRow').dataset.sentence !== cleanSentenceKey(state.activeSelection?.sentence || '')) {
+        closeSentenceEdit();
+      }
       document.getElementById('popLoadingState').classList.add('hidden');
       document.getElementById('popMainBody').classList.remove('hidden');
 
@@ -216,6 +261,16 @@
     async function openWordAnalysis(tokenEl, forceAiRefresh = false) {
       const active = getActiveText();
       if (!active) return;
+
+      // A click on any part of a saved unit opens the whole unit.
+      const owner = state.savedWords[tokenEl.dataset.owner];
+      if (owner?.isPhrase) {
+        return openPhraseAnalysis(owner.word, tokenEl.dataset.sentence, Number(tokenEl.dataset.sIdx),
+          owner.startTokenIdx, owner.endTokenIdx, tokenEl.getBoundingClientRect(), forceAiRefresh);
+      }
+      if (owner) {
+        tokenEl = document.querySelector(`.word-token[data-occ-id="${CSS.escape(owner.occId)}"]`) || tokenEl;
+      }
 
       const occId = tokenEl.dataset.occId;
       const sIdx = Number(tokenEl.dataset.sIdx);
@@ -515,6 +570,7 @@
     }
 
     function closePopover() {
+      closeSentenceEdit();
       const pop = document.getElementById('wordPopover');
       if (pop) {
         pop.classList.remove('popover-visible');
@@ -694,6 +750,7 @@ Return ONLY valid JSON: {"georgianTranslation": "..."}`;
           }
         });
 
+        delete state.aiCache[`__sentedit__::${cleanSent}`];
         if (isStillShown()) {
           if (state.currentAnalysis) state.currentAnalysis.sentenceTranslation = newKa;
           if (sentEl) sentEl.textContent = newKa;

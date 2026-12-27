@@ -68,6 +68,39 @@
       renderReader();
     }
 
+    // Which saved unit each word belongs to: a saved phrase covering it, or a saved word
+    // (e.g. a separable verb) that lists it as one of its other parts.
+    function findUnitOwners(textId, sentenceIdx, sentence, tokens) {
+      const words = tokens.filter(t => t.type === 'word');
+      const saved = Object.values(state.savedWords).filter(
+        w => w.textId === textId && w.sentenceIdx === sentenceIdx && w.color && w.color !== 'none'
+      );
+      const owners = new Map();
+      // Shorter phrases first, so that the longest one covering a word wins.
+      const phrases = saved.filter(w => w.isPhrase && Number.isInteger(w.startTokenIdx) && Number.isInteger(w.endTokenIdx))
+        .sort((a, b) => (a.endTokenIdx - a.startTokenIdx) - (b.endTokenIdx - b.startTokenIdx));
+      phrases.forEach(w => {
+        for (let i = w.startTokenIdx; i <= w.endTokenIdx; i++) owners.set(i, w);
+      });
+      saved.forEach(w => {
+        const isWord = !w.isPhrase && w.occId === getOccurrenceId(textId, sentenceIdx, w.tokenIdx);
+        if (!isWord && !phrases.includes(w)) return;
+        // Stored positions are only trusted while the sentence is unchanged.
+        if (cleanSentenceKey(w.sentence) !== cleanSentenceKey(sentence)) return;
+        const head = isWord ? w.tokenIdx : w.startTokenIdx;
+        (w.companionSurface || []).flatMap(c => tokenizeGermanSentence(String(c)))
+          .filter(t => t.type === 'word').forEach(part => {
+            const norm = normalizeGerman(part.text);
+            const nearest = words
+              .filter(t => normalizeGerman(t.text) === norm && t.wordIdx !== head && !owners.has(t.wordIdx)
+                && !saved.some(s => s.occId === getOccurrenceId(textId, sentenceIdx, t.wordIdx)))
+              .sort((a, b) => Math.abs(a.wordIdx - head) - Math.abs(b.wordIdx - head))[0];
+            if (nearest) owners.set(nearest.wordIdx, w);
+          });
+      });
+      return owners;
+    }
+
     function renderReader() {
       renderTextSwitcher();
       const active = getActiveText();
@@ -86,9 +119,7 @@
           const sIdx = globalSentenceIdx++;
           const tokens = tokenizeGermanSentence(sObj.text);
 
-          const phraseMarks = Object.values(state.savedWords).filter(
-            w => w.isPhrase && w.textId === active.id && w.sentenceIdx === sIdx && w.color && w.color !== 'none'
-          );
+          const owners = findUnitOwners(active.id, sIdx, sObj.text, tokens);
 
           const tokenHtml = tokens.map((tok) => {
             if (tok.type === 'sep') {
@@ -97,20 +128,19 @@
             totalWordCount++;
             const occId = getOccurrenceId(active.id, sIdx, tok.wordIdx);
             const savedEntry = state.savedWords[occId];
+            const owner = owners.get(tok.wordIdx);
             let hlClass = '';
 
-            if (savedEntry && savedEntry.color && savedEntry.color !== 'none') {
+            if (owner && owner.isPhrase) {
+              hlClass = `phrase-hl-${owner.color}`;
+            } else if (savedEntry && savedEntry.color && savedEntry.color !== 'none') {
               hlClass = `hl-${savedEntry.color}`;
-            } else {
-              const coveringPhrase = phraseMarks.find(
-                pm => tok.wordIdx >= pm.startTokenIdx && tok.wordIdx <= pm.endTokenIdx
-              );
-              if (coveringPhrase) {
-                hlClass = `phrase-hl-${coveringPhrase.color}`;
-              }
+            } else if (owner) {
+              hlClass = `hl-${owner.color}`;
             }
+            const ownerAttr = owner ? ` data-owner="${escapeHtml(owner.occId)}"` : '';
 
-            return `<span class="word-token ${hlClass}" data-occ-id="${escapeHtml(occId)}" data-s-idx="${sIdx}" data-t-idx="${tok.wordIdx}" data-word="${escapeHtml(tok.text)}" data-sentence="${escapeHtml(sObj.text)}">${escapeHtml(tok.text)}</span>`;
+            return `<span class="word-token ${hlClass}"${ownerAttr} data-occ-id="${escapeHtml(occId)}" data-s-idx="${sIdx}" data-t-idx="${tok.wordIdx}" data-word="${escapeHtml(tok.text)}" data-sentence="${escapeHtml(sObj.text)}">${escapeHtml(tok.text)}</span>`;
           }).join('');
 
           return `<span class="sentence-span" data-s-idx="${sIdx}">${tokenHtml}</span>`;

@@ -216,15 +216,17 @@
     function getBestSavedSentenceTranslation(sentence) {
       const cleanS = cleanSentenceKey(sentence);
       if (!cleanS) return '';
-      if (BUILTIN_SENTENCES[cleanS]) return BUILTIN_SENTENCES[cleanS];
-      if (state.aiCache[`__sent__::${cleanS}`]) return state.aiCache[`__sent__::${cleanS}`];
-
+      // Saved words are synced between devices, so a corrected translation there wins.
       for (const w of Object.values(state.savedWords)) {
         if (w && cleanSentenceKey(w.sentence) === cleanS && w.sentenceTranslation && !w.sentenceTranslation.startsWith('წინადადების დეტალური')) {
           state.aiCache[`__sent__::${cleanS}`] = w.sentenceTranslation;
           return w.sentenceTranslation;
         }
       }
+      if (state.aiCache[`__sentedit__::${cleanS}`]) return state.aiCache[`__sentedit__::${cleanS}`];
+      if (BUILTIN_SENTENCES[cleanS]) return BUILTIN_SENTENCES[cleanS];
+      if (state.aiCache[`__sent__::${cleanS}`]) return state.aiCache[`__sent__::${cleanS}`];
+
       const suffix = `::${cleanS}`;
       for (const [k, entry] of Object.entries(state.aiCache)) {
         if (k.endsWith(suffix) && entry && typeof entry === 'object' && entry.sentenceTranslation) {
@@ -886,9 +888,10 @@ ${fields},
     }
 
     function storeTargetResult(parsed, { word, cleanSent, isPhrase, skipShared, cacheKey, unit, existingSentKa }) {
-      const finalSentenceKa = (existingSentKa && !skipShared)
-        ? existingSentKa
-        : (parsed.sentenceTranslation.trim() || existingSentKa);
+      // Read again: the user may have corrected the translation while the answer was on its way.
+      // Only the sentence's own refresh button replaces an existing translation.
+      const finalSentenceKa = getBestSavedSentenceTranslation(cleanSent)
+        || parsed.sentenceTranslation.trim() || existingSentKa;
 
       const result = Morph.reconcile({
         word,
