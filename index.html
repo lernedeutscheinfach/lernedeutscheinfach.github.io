@@ -649,11 +649,21 @@
       <div class="bg-[#FAF9F6] border border-stone-200/80 rounded-xl p-2.5">
         <div class="flex items-center justify-between gap-2 mb-0.5">
           <div class="text-[10px] font-bold uppercase tracking-wider text-slate-400">წინადადების თარგმანი</div>
+          <div class="flex items-center gap-2">
+          <button type="button" onclick="startSentenceEdit()" class="px-1.5 py-0.5 rounded-md text-xs text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 transition-colors" title="თარგმანის შეცვლა">✎ შეცვლა</button>
           <button type="button" id="popRetranslateSentBtn" onclick="retranslateCurrentSentence()" class="px-1.5 py-0.5 rounded-md text-xs text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 transition-colors" title="წინადადების თავიდან თარგმნა">
             ↻
           </button>
+          </div>
         </div>
         <p id="popSentenceTranslation" class="text-xs sm:text-sm text-slate-700 leading-relaxed">...</p>
+        <div id="popSentenceEditRow" class="hidden">
+          <textarea id="popSentenceInput" rows="3" maxlength="1000" class="w-full text-xs sm:text-sm text-slate-700 bg-white border border-indigo-200 rounded-lg px-2.5 py-1.5"></textarea>
+          <div class="flex items-center gap-2 mt-0.5">
+            <button type="button" onclick="saveSentenceEdit()" class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold">შენახვა</button>
+            <button type="button" onclick="closeSentenceEdit()" class="px-3 py-1.5 rounded-lg bg-stone-100 hover:bg-stone-200 text-slate-700 text-xs font-semibold">გაუქმება</button>
+          </div>
+        </div>
       </div>
 
       <!-- German Synonyms Info -->
@@ -729,10 +739,10 @@
   </div>
 
   <script src="js/01-state.js?v=2"></script>
-  <script src="js/02-reader.js?v=1"></script>
+  <script src="js/02-reader.js?v=2"></script>
   <script src="js/02b-morphology.js?v=2"></script>
-  <script src="js/03-grammar-engine.js?v=4"></script>
-  <script src="js/04-popover.js?v=3"></script>
+  <script src="js/03-grammar-engine.js?v=5"></script>
+  <script src="js/04-popover.js?v=4"></script>
   <script src="js/05-meanings-and-words.js?v=2"></script>
   <script src="js/06-modals.js?v=1"></script>
   <script src="js/07-cloud-sync.js?v=2"></script>
